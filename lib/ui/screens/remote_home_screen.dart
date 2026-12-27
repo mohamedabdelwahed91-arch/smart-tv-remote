@@ -532,13 +532,22 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
                     size: 24,
                   ),
                 ),
-                const SizedBox(height: 16),
-                _labeledSmallButton(
-                  label: 'القنوات',
-                  icon: Icons.format_list_numbered_rtl_rounded,
-                  width: 72,
-                  onTap: () => c.pressKey(RemoteKey.chList),
-                ),
+                  const SizedBox(height: 12),
+                  _labeledSmallButton(
+                    label: 'القنوات',
+                    icon: Icons.format_list_numbered_rtl_rounded,
+                    width: 72,
+                    height: 46,
+                    onTap: () => c.pressKey(RemoteKey.chList),
+                  ),
+                  const SizedBox(height: 10),
+                  _labeledSmallButton(
+                    label: 'ترجمة',
+                    icon: Icons.subtitles_outlined,
+                    width: 72,
+                    height: 46,
+                    onTap: () => c.pressKey(RemoteKey.subtitle),
+                  ),
               ],
             ),
             VerticalRockerWidget(
@@ -794,9 +803,99 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
       (TvAppShortcut.browser, const Color(0xFFAB47BC), Icons.public_rounded),
     ];
 
+    final currentVol = (c.currentVolume ?? 15).clamp(0, 100);
+    final sources = [
+      ('tv', 'TV'),
+      ('hdmi1', 'HDMI 1'),
+      ('hdmi2', 'HDMI 2'),
+      ('hdmi3', 'HDMI 3'),
+      ('av', 'AV'),
+    ];
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const Text(
+          'تحكم مباشر بمستوى الصوت (0–100)',
+          style: TextStyle(
+            color: Colors.white70,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          decoration: BoxDecoration(
+            color: const Color(0xFF141A28),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.white10),
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.volume_up_rounded, color: Colors.white70, size: 20),
+              Expanded(
+                child: Slider(
+                  value: currentVol.toDouble(),
+                  min: 0,
+                  max: 100,
+                  activeColor: accent,
+                  onChanged: (val) => c.setVolumeLevel(val.round()),
+                ),
+              ),
+              SizedBox(
+                width: 30,
+                child: Text(
+                  '$currentVol',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'اختيار مدخل الشاشة المباشر (HDMI / TV)',
+          style: TextStyle(
+            color: Colors.white70,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: sources
+                  .map(
+                    (s) => Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: TactileRemoteButton(
+                        width: 72,
+                        height: 42,
+                        onPressed: () => c.changeInputSource(s.$1),
+                        child: Text(
+                          s.$2,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
         const Text(
           'تشغيل سريع للتطبيقات على الشاشة',
           style: TextStyle(

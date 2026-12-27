@@ -275,6 +275,8 @@ class SamsungTizenDriver extends TvDriver {
         return 'KEY_INFO';
       case RemoteKey.guide:
         return 'KEY_GUIDE';
+      case RemoteKey.subtitle:
+        return 'KEY_CAPTION';
       case RemoteKey.up:
         return 'KEY_UP';
       case RemoteKey.down:

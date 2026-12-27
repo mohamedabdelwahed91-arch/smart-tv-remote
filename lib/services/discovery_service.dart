@@ -617,25 +617,49 @@ class DiscoveryService {
 
   Future<TvDevice?> _fetchVidaaDescriptor(String ip) async {
     try {
-      final uri = Uri.parse('http://$ip:38400/MediaServer/rendererdevicedesc.xml');
-      final resp =
-          await http.get(uri).timeout(const Duration(milliseconds: 1400));
-      if (resp.statusCode != 200) return null;
-      final xml = resp.body;
-      final friendly = _extractXmlTag(xml, 'friendlyName');
+      final results = await Future.wait([
+        http
+            .get(Uri.parse('http://$ip:38400/MediaServer/rendererdevicedesc.xml'))
+            .timeout(const Duration(milliseconds: 1400))
+            .then<http.Response?>((r) => r.statusCode == 200 ? r : null)
+            .catchError((_) => null),
+        http
+            .get(Uri.parse('http://$ip:56790/dd.xml'))
+            .timeout(const Duration(milliseconds: 1200))
+            .then<http.Response?>((r) => r.statusCode == 200 ? r : null)
+            .catchError((_) => null),
+      ]);
+
+      final upnpResp = results[0];
+      final dialResp = results[1];
+      if (upnpResp == null && dialResp == null) return null;
+
+      final xml = upnpResp?.body ?? '';
+      final dialXml = dialResp?.body ?? '';
+
+      final friendly =
+          _extractXmlTag(dialXml, 'friendlyName') ?? _extractXmlTag(xml, 'friendlyName');
+      final retailModel = _extractXmlTag(dialXml, 'modelName');
+      final boardModel =
+          RegExp(r'model_name=([^\r\n<]+)').firstMatch(xml)?.group(1)?.trim();
+      final model = retailModel ?? boardModel;
       final wifiHex = RegExp(r'macWifi=([0-9a-fA-F]{12})').firstMatch(xml)?.group(1);
       final ethHex = RegExp(r'\bmac=([0-9a-fA-F]{12})').firstMatch(xml)?.group(1);
-      final model = RegExp(r'model_name=([^\r\n<]+)').firstMatch(xml)?.group(1)?.trim();
+
       String? fmtMac(String? h) {
         if (h == null || h.length != 12) return null;
         final up = h.toUpperCase();
         return List.generate(6, (i) => up.substring(i * 2, i * 2 + 2)).join(':');
       }
 
+      final displayName = (friendly != null && friendly.isNotEmpty)
+          ? (model != null && model.isNotEmpty
+              ? 'توشيبا $model ($friendly)'
+              : 'شاشة توشيبا $friendly')
+          : 'شاشة توشيبا VIDAA ($ip)';
+
       return TvDevice.create(
-        name: friendly != null && friendly.isNotEmpty
-            ? 'شاشة توشيبا $friendly'
-            : 'شاشة توشيبا VIDAA ($ip)',
+        name: displayName,
         ip: ip,
         brand: TvBrand.toshiba,
         protocol: TvProtocol.vidaaMqtt,

@@ -14,6 +14,7 @@ const SAMSUNG_KEY_MAP = {
   menu: 'KEY_MENU',
   info: 'KEY_INFO',
   guide: 'KEY_GUIDE',
+  subtitle: 'KEY_CAPTION',
   up: 'KEY_UP',
   down: 'KEY_DOWN',
   left: 'KEY_LEFT',

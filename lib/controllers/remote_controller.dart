@@ -51,6 +51,7 @@ class RemoteController extends ChangeNotifier {
   bool get isScanning => _isScanning;
   bool get hapticEnabled => _hapticEnabled;
   bool get isConnected => connectionState == TvConnectionState.connected;
+  int? get currentVolume => _activeDriver?.currentVolume;
 
   Future<void> initialize() async {
     final prefs = await SharedPreferences.getInstance();
@@ -333,6 +334,33 @@ class RemoteController extends ChangeNotifier {
 
   TvDriver? get _activeDriver =>
       _activeDevice != null ? _driverPool[_activeDevice!.id] : null;
+
+  /// طلب إظهار كود PIN جديد على الشاشة
+  Future<void> refreshPin() async {
+    final drv = _activeDriver;
+    if (drv == null) return;
+    _deviceErrors[_activeDevice!.id] = null;
+    notifyListeners();
+    await drv.requestNewPin();
+  }
+
+  /// ضبط مستوى الصوت المباشر (0–100)
+  Future<void> setVolumeLevel(int volume) async {
+    if (_activeDevice == null) return;
+    final drv = _activeDriver ?? await _ensurePersistentDriver(_activeDevice!);
+    await drv.setVolumeLevel(volume);
+    notifyListeners();
+  }
+
+  /// تحويل مدخل الشاشة المباشر (TV / HDMI 1 / HDMI 2 / HDMI 3 / AV)
+  Future<void> changeInputSource(String sourceKey) async {
+    if (_hapticEnabled) {
+      HapticFeedback.selectionClick();
+    }
+    if (_activeDevice == null) return;
+    final drv = _activeDriver ?? await _ensurePersistentDriver(_activeDevice!);
+    await drv.changeInputSource(sourceKey);
+  }
 
   /// إرسال كود الـ PIN الظاهر على شاشات Android TV (6 خانات) أو VIDAA (4 أرقام)
   Future<void> submitPin(String pin) async {

@@ -90,6 +90,7 @@ class RokuEcpDriver extends TvDriver {
         return 'InputHDMI1';
       case RemoteKey.menu:
       case RemoteKey.info:
+      case RemoteKey.subtitle:
         return 'Info';
       case RemoteKey.guide:
       case RemoteKey.chList:

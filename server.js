@@ -169,10 +169,13 @@ function buildPublicSnapshot() {
     statesObj[id] = st.state;
   }
 
+  const activeDrv = activeDevice ? driverPool.get(activeDevice.id) : null;
+
   return {
     activeDevice,
     connectionState: activeSt.state,
     errorMessage: activeSt.error,
+    currentVolume: activeDrv?.currentVolume ?? null,
     deviceStates: statesObj,
     savedDevices,
     discoveredDevices,
@@ -587,6 +590,37 @@ const server = http.createServer(async (req, res) => {
     const drv = activeDevice ? driverPool.get(activeDevice.id) : null;
     if (drv && typeof drv.submitPairingPin === 'function') {
       await drv.submitPairingPin(body.pin);
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/volume') {
+    const body = await readJsonBody(req);
+    if (!activeDevice) return sendJson(res, 400, { ok: false });
+    let drv = driverPool.get(activeDevice.id);
+    if (!drv) {
+      drv = await ensurePersistentConnection(activeDevice);
+    }
+    if (drv && typeof drv.setExactVolume === 'function') {
+      await drv.setExactVolume(body.volume);
+      broadcastState();
+    }
+    return sendJson(res, 200, { ok: true, volume: drv?.currentVolume ?? null });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/source') {
+    const body = await readJsonBody(req);
+    if (!activeDevice || !body.source) return sendJson(res, 400, { ok: false });
+    let drv = driverPool.get(activeDevice.id);
+    if (!drv) {
+      drv = await ensurePersistentConnection(activeDevice);
+    }
+    if (drv) {
+      if (typeof drv.changeSource === 'function') {
+        await drv.changeSource(body.source);
+      } else {
+        await drv.sendKey('source');
+      }
     }
     return sendJson(res, 200, { ok: true });
   }

@@ -83,6 +83,8 @@ class _PinPairingDialogState extends State<PinPairingDialog> {
                 autofocus: true,
                 textAlign: TextAlign.center,
                 textDirection: TextDirection.ltr,
+                keyboardType:
+                    isAndroidTv ? TextInputType.text : TextInputType.number,
                 maxLength: isAndroidTv ? 6 : 4,
                 textCapitalization: TextCapitalization.characters,
                 style: const TextStyle(
@@ -115,6 +117,16 @@ class _PinPairingDialogState extends State<PinPairingDialog> {
             ],
           ),
           actions: [
+            TextButton.icon(
+              onPressed: _submitting
+                  ? null
+                  : () {
+                      _pinCtrl.clear();
+                      widget.controller.refreshPin();
+                    },
+              icon: const Icon(Icons.refresh_rounded, size: 17),
+              label: const Text('كود جديد'),
+            ),
             TextButton(
               onPressed: _submitting ? null : () => Navigator.of(context).pop(),
               child: const Text('إلغاء'),

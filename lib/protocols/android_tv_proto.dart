@@ -287,6 +287,8 @@ class AndroidTvProto {
         return 165; // KEYCODE_INFO
       case RemoteKey.guide:
         return 172; // KEYCODE_GUIDE
+      case RemoteKey.subtitle:
+        return 175; // KEYCODE_CAPTIONS
       case RemoteKey.up:
         return 19; // KEYCODE_DPAD_UP
       case RemoteKey.down:

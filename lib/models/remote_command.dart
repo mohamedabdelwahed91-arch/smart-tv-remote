@@ -5,6 +5,7 @@ enum RemoteKey {
   menu,
   info,
   guide,
+  subtitle,
 
   // الأسهم والتنقل
   up,

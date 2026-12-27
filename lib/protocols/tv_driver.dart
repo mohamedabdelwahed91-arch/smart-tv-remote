@@ -59,9 +59,18 @@ abstract class TvDriver {
     }
   }
 
+  int? get currentVolume => null;
+
   Future<void> connect();
+  Future<void> requestNewPin() async {
+    await connect();
+  }
   Future<void> submitPairingPin(String pin) async {}
   Future<void> sendKey(RemoteKey key);
+  Future<void> setVolumeLevel(int volume) async {}
+  Future<void> changeInputSource(String sourceKey) async {
+    await sendKey(RemoteKey.source);
+  }
   Future<void> sendText(String text) async {}
   Future<void> launchApp(TvAppShortcut app) async {}
   Future<void> disconnect();

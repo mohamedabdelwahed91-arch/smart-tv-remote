@@ -124,6 +124,15 @@
       : 'لم يتم اختيار شاشة بعد';
     document.getElementById('chkAutoStart').checked = Boolean(appState.autoStartEnabled);
 
+    if (typeof appState.currentVolume === 'number') {
+      const rng = document.getElementById('rangeVolume');
+      const lbl = document.getElementById('lblVolumeVal');
+      if (document.activeElement !== rng) {
+        rng.value = String(appState.currentVolume);
+      }
+      lbl.textContent = String(appState.currentVolume);
+    }
+
     // شريط التنبيهات
     renderBanner();
 
@@ -178,9 +187,14 @@
     }
 
     if (st === 'awaitingPin') {
+      const isVidaa = appState.activeDevice?.protocol === 'vidaaMqtt';
       banner.className = 'status-banner warn';
       banner.innerHTML = `
-        <span>🔑 الشاشة تعرض كود PIN للاقتران حالياً.</span>
+        <span>🔑 ${
+          isVidaa
+            ? 'أدخل كود الـ 4 أرقام لتفعيل الأسهم والقنوات (الصوت ويوتيوب ونتفليكس والطاقة شغالين فوراً بدون كود!).'
+            : 'الشاشة تعرض كود PIN للاقتران حالياً.'
+        }</span>
         <div class="banner-actions">
           <button class="banner-btn" id="btnReopenPin" type="button">إدخال الكود</button>
         </div>
@@ -364,13 +378,33 @@
     btn.addEventListener('pointerleave', stopRepeat);
   });
 
-  // اختصارات التطبيقات
+  // اختصارات التطبيقات والمداخل وشريط الصوت المباشر
   document.querySelectorAll('[data-app]').forEach((btn) => {
     btn.addEventListener('click', () => {
       vibrate(25);
       apiPost('/api/app', { app: btn.getAttribute('data-app') });
     });
   });
+
+  document.querySelectorAll('[data-source]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      vibrate(20);
+      apiPost('/api/source', { source: btn.getAttribute('data-source') });
+    });
+  });
+
+  (() => {
+    const rng = document.getElementById('rangeVolume');
+    const lbl = document.getElementById('lblVolumeVal');
+    let volTimer = null;
+    rng.addEventListener('input', () => {
+      lbl.textContent = rng.value;
+      clearTimeout(volTimer);
+      volTimer = setTimeout(() => {
+        apiPost('/api/volume', { volume: Number(rng.value) });
+      }, 110);
+    });
+  })();
 
   // التبويبات
   document.querySelectorAll('.tab-btn').forEach((tab) => {

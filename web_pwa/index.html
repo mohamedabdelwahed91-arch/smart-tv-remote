@@ -96,6 +96,7 @@
           <div class="center-stack">
             <button class="r-btn mute-circle" data-key="mute" type="button" title="كتم الصوت">🔇</button>
             <button class="r-btn chlist-btn" data-key="chList" type="button">القنوات</button>
+            <button class="r-btn chlist-btn" data-key="subtitle" type="button">💬 ترجمة</button>
           </div>
 
           <div class="rocker">
@@ -170,8 +171,24 @@
         </div>
       </section>
 
-      <!-- 4. تبويب التطبيقات والإعدادات -->
+      <!-- 4. تبويب التطبيقات والمداخل والإعدادات -->
       <section id="tab-apps" class="tab-panel">
+        <div class="section-title">🔊 تحكم مباشر بمستوى الصوت (0–100)</div>
+        <div class="vol-slider-card">
+          <span class="vol-ico">🔈</span>
+          <input id="rangeVolume" type="range" min="0" max="100" value="15" dir="ltr" />
+          <span id="lblVolumeVal" class="vol-val">15</span>
+        </div>
+
+        <div class="section-title">🔌 اختيار مدخل الشاشة المباشر (HDMI / TV)</div>
+        <div class="sources-row" dir="ltr">
+          <button class="r-btn src-chip" data-source="tv" type="button">📺 TV</button>
+          <button class="r-btn src-chip" data-source="hdmi1" type="button">HDMI 1</button>
+          <button class="r-btn src-chip" data-source="hdmi2" type="button">HDMI 2</button>
+          <button class="r-btn src-chip" data-source="hdmi3" type="button">HDMI 3</button>
+          <button class="r-btn src-chip" data-source="av" type="button">AV</button>
+        </div>
+
         <div class="section-title">تشغيل سريع للتطبيقات على الشاشة</div>
         <div class="apps-grid">
           <button class="r-btn app-card app-yt" data-app="youtube" type="button">▶ YouTube</button>

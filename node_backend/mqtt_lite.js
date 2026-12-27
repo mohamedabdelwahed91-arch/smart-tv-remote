@@ -47,7 +47,13 @@ class LiteMqttClient extends EventEmitter {
 
       if (this.useTls) {
         this.socket = tls.connect(
-          { host: this.host, port: this.port, rejectUnauthorized: false },
+          {
+            host: this.host,
+            port: this.port,
+            rejectUnauthorized: false,
+            minVersion: 'TLSv1',
+            maxVersion: 'TLSv1.2',
+          },
           onTcpReady
         );
       } else {
