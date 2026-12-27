@@ -102,12 +102,12 @@ jobs:
           name: smart-tv-remote-android-apk
           path: smart-tv-remote-android.apk
 
-      - name: Attach Android APK to GitHub Release v1.1.0
+      - name: Attach Android APK to GitHub Release v1.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view v1.1.0 || gh release create v1.1.0 --latest --title "ريموت الشاشات الذكي v1.1.0 (سامسونج + توشيبا 55U5965 + هاير)" --notes "نسخة محدثة تدعم شاشات سامسونج وتوشيبا 55U5965 (MQTT TLSv1.2 + UPnP 38400 + DIAL 56789 + HDMI + شريط الصوت المباشر) وهاير بدون كمبيوتر."
-          gh release upload v1.1.0 smart-tv-remote-android.apk --clobber
+          gh release view v1.2.0 || gh release create v1.2.0 --latest --title "ريموت الشاشات الذكي v1.2.0 (تسجيل دائم + أكثر من شاشة لنفس الماركة)" --notes "تحديث شامل v1.2.0: اكتشاف فائق السرعة لجميع الشاشات من نفس الماركة (أكثر من شاشة سامسونج/توشيبا/هاير معاً)، تسجيل وحفظ دائم للأجهزة بمعرف الـ MAC الفعلي حتى لو تغير الـ IP أو كانت الشاشة مغلقة، وشريط تبديل فوري أعلى الريموت."
+          gh release upload v1.2.0 smart-tv-remote-android.apk --clobber
 
   # =========================================================================
   # 2. بناء ملف IPA مستقل للآيفون على سيرفر macOS (للتثبيت عبر Sideloadly / AltStore)
@@ -163,9 +163,9 @@ jobs:
           name: smart-tv-remote-iphone-ipa
           path: smart-tv-remote-ios.ipa
 
-      - name: Attach iPhone IPA to GitHub Release v1.1.0
+      - name: Attach iPhone IPA to GitHub Release v1.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view v1.1.0 || gh release create v1.1.0 --latest --title "ريموت الشاشات الذكي v1.1.0 (سامسونج + توشيبا 55U5965 + هاير)" --notes "نسخة محدثة تدعم شاشات سامسونج وتوشيبا 55U5965 (MQTT TLSv1.2 + UPnP 38400 + DIAL 56789 + HDMI + شريط الصوت المباشر) وهاير بدون كمبيوتر."
-          gh release upload v1.1.0 smart-tv-remote-ios.ipa --clobber
+          gh release view v1.2.0 || gh release create v1.2.0 --latest --title "ريموت الشاشات الذكي v1.2.0 (تسجيل دائم + أكثر من شاشة لنفس الماركة)" --notes "تحديث شامل v1.2.0: اكتشاف فائق السرعة لجميع الشاشات من نفس الماركة (أكثر من شاشة سامسونج/توشيبا/هاير معاً)، تسجيل وحفظ دائم للأجهزة بمعرف الـ MAC الفعلي حتى لو تغير الـ IP أو كانت الشاشة مغلقة، وشريط تبديل فوري أعلى الريموت."
+          gh release upload v1.2.0 smart-tv-remote-ios.ipa --clobber
