@@ -1,0 +1,171 @@
+name: Build Standalone Mobile Apps (Android APK + iOS IPA)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # =========================================================================
+  # 0. فك حزمة ملفات المشروع تلقائياً في المستودع (أول مرة فقط)
+  # =========================================================================
+  unpack-source:
+    name: Unpack Project Source Tree
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack project_bundle.json.gz if present
+        run: |
+          if [ -f "project_bundle.json.gz" ]; then
+            python3 -c '
+          import gzip, json, pathlib
+          data = json.loads(gzip.open("project_bundle.json.gz", "rt", encoding="utf-8").read())
+          for item in data:
+              p = pathlib.Path(item["path"])
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(item["content"], encoding="utf-8")
+          print(f"Unpacked {len(data)} files.")
+          '
+            rm -f project_bundle.json.gz
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Add complete Smart TV Remote project source tree [skip ci]" || true
+            git push origin HEAD:main || true
+          fi
+
+  # =========================================================================
+  # 1. بناء ملف APK مستقل للأندرويد (يعمل مباشرة بدون ويندوز للأبد)
+  # =========================================================================
+  build-android-apk:
+    name: Build Android APK
+    needs: unpack-source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Ensure Source Unpacked
+        run: |
+          if [ -f "project_bundle.json.gz" ]; then
+            python3 -c '
+          import gzip, json, pathlib
+          for item in json.loads(gzip.open("project_bundle.json.gz", "rt", encoding="utf-8").read()):
+              p = pathlib.Path(item["path"])
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(item["content"], encoding="utf-8")
+          '
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter Stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Generate Platform Scaffolding & Apply Wi-Fi / Multicast Permissions
+        run: |
+          mkdir -p /tmp/custom_android
+          cp android/app/src/main/AndroidManifest.xml /tmp/custom_android/AndroidManifest.xml
+          cp android/app/src/main/kotlin/com/smartremote/tv/MainActivity.kt /tmp/custom_android/MainActivity.kt
+          rm -rf android
+          flutter create --org com.smartremote --platforms=android .
+          cp /tmp/custom_android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/kotlin/com/smartremote/smart_tv_remote
+          sed 's/^package com\.smartremote\.tv$/package com.smartremote.smart_tv_remote/' /tmp/custom_android/MainActivity.kt > android/app/src/main/kotlin/com/smartremote/smart_tv_remote/MainActivity.kt
+
+      - name: Install Dart & Flutter Dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk smart-tv-remote-android.apk
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-tv-remote-android-apk
+          path: smart-tv-remote-android.apk
+
+      - name: Attach Android APK to GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view v1.0.0 || gh release create v1.0.0 --title "ريموت الشاشات الذكي v1.0.0 (Android APK + iPhone IPA)" --notes "تطبيق مستقل للتحكم في شاشات سامسونج وتوشيبا وهاير عبر الواي فاي مباشرة بدون كمبيوتر."
+          gh release upload v1.0.0 smart-tv-remote-android.apk --clobber
+
+  # =========================================================================
+  # 2. بناء ملف IPA مستقل للآيفون على سيرفر macOS (للتثبيت عبر Sideloadly / AltStore)
+  # =========================================================================
+  build-ios-ipa:
+    name: Build iPhone iOS IPA
+    needs: unpack-source
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Ensure Source Unpacked
+        run: |
+          if [ -f "project_bundle.json.gz" ]; then
+            python3 -c '
+          import gzip, json, pathlib
+          for item in json.loads(gzip.open("project_bundle.json.gz", "rt", encoding="utf-8").read()):
+              p = pathlib.Path(item["path"])
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(item["content"], encoding="utf-8")
+          '
+          fi
+
+      - name: Setup Flutter Stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Generate Xcode Project & Apply Local Network Permissions
+        run: |
+          mkdir -p /tmp/custom_ios
+          cp ios/Runner/Info.plist /tmp/custom_ios/Info.plist
+          rm -rf ios
+          flutter create --org com.smartremote --platforms=ios .
+          cp /tmp/custom_ios/Info.plist ios/Runner/Info.plist
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build Unsigned Release iOS App & Package IPA
+        run: |
+          flutter build ios --release --no-codesign
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r -y smart-tv-remote-ios.ipa Payload
+
+      - name: Upload iPhone IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-tv-remote-iphone-ipa
+          path: smart-tv-remote-ios.ipa
+
+      - name: Attach iPhone IPA to GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view v1.0.0 || gh release create v1.0.0 --title "ريموت الشاشات الذكي v1.0.0 (Android APK + iPhone IPA)" --notes "تطبيق مستقل للتحكم في شاشات سامسونج وتوشيبا وهاير عبر الواي فاي مباشرة بدون كمبيوتر."
+          gh release upload v1.0.0 smart-tv-remote-ios.ipa --clobber
