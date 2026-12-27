@@ -371,8 +371,7 @@ class DiscoveryService {
         if (dg == null) return;
 
         final senderIp = dg.address.address;
-        final asciiPayload =
-            latin1.decode(dg.data, allowMalformed: true);
+        final asciiPayload = latin1.decode(dg.data);
         if (asciiPayload.contains('_androidtvremote2')) {
           final readableName = _extractReadableMdnsInstanceName(dg.data) ??
               _ssdpCacheByIp[senderIp]?.friendlyName ??
