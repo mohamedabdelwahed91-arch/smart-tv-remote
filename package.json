@@ -1,0 +1,10 @@
+{
+  "name": "smart-tv-remote-wifi",
+  "version": "1.0.0",
+  "description": "ريموت ذكي لشاشات سامسونج وتوشيبا وهاير يعمل مباشرة بـ Node.js كتطبيق موبايل PWA عبر الواي فاي بدون أي مكتبات خارجية",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node node_backend/self_test.js"
+  }
+}

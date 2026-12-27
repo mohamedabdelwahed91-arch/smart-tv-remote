@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0A0D14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ريموت الشاشات" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>ريموت الشاشات الذكي — سامسونج • توشيبا • هاير</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- الشريط العلوي -->
+    <header class="top-bar">
+      <button id="btnOpenDevices" class="device-pill" type="button">
+        <span id="statusDot" class="status-dot"></span>
+        <div class="device-pill-text">
+          <div id="activeTvName" class="tv-title">اضغط لاختيار شاشة على الواي فاي</div>
+          <div id="activeTvSub" class="tv-sub">سامسونج • توشيبا • هاير</div>
+        </div>
+        <span class="chevron">▾</span>
+      </button>
+
+      <button id="btnPhoneQr" class="circle-btn" type="button" title="فتح على الموبايل / QR">
+        📱
+      </button>
+      <button id="btnKeyboard" class="circle-btn" type="button" title="إرسال نص بالكيبورد">
+        ⌨️
+      </button>
+      <button id="btnPower" class="circle-btn power-btn" type="button" data-key="power" title="تشغيل / إيقاف الشاشة">
+        ⏻
+      </button>
+    </header>
+
+    <!-- تنبيه الحالة (موافقة سامسونج / PIN / خطأ) -->
+    <div id="statusBanner" class="status-banner hidden"></div>
+
+    <!-- التبويبات الأربعة -->
+    <nav class="mode-tabs">
+      <button class="tab-btn active" data-tab="remote" type="button">🎮 الريموت</button>
+      <button class="tab-btn" data-tab="touch" type="button">👆 اللمس</button>
+      <button class="tab-btn" data-tab="numpad" type="button">🔢 الأرقام</button>
+      <button class="tab-btn" data-tab="apps" type="button">📺 التطبيقات</button>
+    </nav>
+
+    <!-- محتوى التبويبات -->
+    <main class="remote-body">
+      <!-- 1. تبويب الريموت الرئيسي -->
+      <section id="tab-remote" class="tab-panel active">
+        <div class="row-4">
+          <button class="r-btn small-labeled" data-key="source" type="button">
+            <span class="ico">🔌</span><span>المصدر</span>
+          </button>
+          <button class="r-btn small-labeled" data-key="menu" type="button">
+            <span class="ico">⚙️</span><span>القائمة</span>
+          </button>
+          <button class="r-btn small-labeled" data-key="info" type="button">
+            <span class="ico">ℹ️</span><span>معلومات</span>
+          </button>
+          <button class="r-btn small-labeled" data-key="guide" type="button">
+            <span class="ico">📋</span><span>الدليل</span>
+          </button>
+        </div>
+
+        <!-- حلقة الأسهم الدائرية (بترتيب فيزيائي LTR لليمين واليسار) -->
+        <div class="dpad-wrap" dir="ltr">
+          <div class="dpad-ring">
+            <button class="dpad-dir dpad-up" data-key="up" data-repeat="true" type="button" aria-label="أعلى">▲</button>
+            <button class="dpad-dir dpad-left" data-key="left" data-repeat="true" type="button" aria-label="يسار">◀</button>
+            <button class="dpad-ok" data-key="ok" type="button">OK</button>
+            <button class="dpad-dir dpad-right" data-key="right" data-repeat="true" type="button" aria-label="يمين">▶</button>
+            <button class="dpad-dir dpad-down" data-key="down" data-repeat="true" type="button" aria-label="أسفل">▼</button>
+          </div>
+        </div>
+
+        <!-- الرجوع والرئيسية والخروج -->
+        <div class="row-3">
+          <button class="r-btn nav-pill" data-key="back" type="button">↩ رجوع</button>
+          <button class="r-btn home-pill" data-key="home" type="button">🏠 الرئيسية</button>
+          <button class="r-btn nav-pill" data-key="exit" type="button">✕ خروج</button>
+        </div>
+
+        <!-- أزرار الصوت والقنوات -->
+        <div class="rockers-row">
+          <div class="rocker">
+            <button class="rocker-btn" data-key="volUp" data-repeat="true" type="button">＋</button>
+            <span class="rocker-label">الصوت</span>
+            <button class="rocker-btn" data-key="volDown" data-repeat="true" type="button">－</button>
+          </div>
+
+          <div class="center-stack">
+            <button class="r-btn mute-circle" data-key="mute" type="button" title="كتم الصوت">🔇</button>
+            <button class="r-btn chlist-btn" data-key="chList" type="button">القنوات</button>
+          </div>
+
+          <div class="rocker">
+            <button class="rocker-btn" data-key="chUp" type="button">▲</button>
+            <span class="rocker-label">القناة</span>
+            <button class="rocker-btn" data-key="chDown" type="button">▼</button>
+          </div>
+        </div>
+
+        <!-- أزرار الميديا -->
+        <div class="media-row" dir="ltr">
+          <button class="r-btn media-btn" data-key="rewind" type="button">⏪</button>
+          <button class="r-btn media-btn accent-border" data-key="play" type="button">▶</button>
+          <button class="r-btn media-btn" data-key="pause" type="button">⏸</button>
+          <button class="r-btn media-btn" data-key="stop" type="button">⏹</button>
+          <button class="r-btn media-btn" data-key="fastForward" type="button">⏩</button>
+        </div>
+      </section>
+
+      <!-- 2. تبويب لوحة اللمس -->
+      <section id="tab-touch" class="tab-panel">
+        <div id="touchpadSurface" class="touchpad-surface">
+          <div class="touchpad-hint">
+            <div class="touch-icon">👆</div>
+            <div>اسحب في أي اتجاه للتنقل • المس للضغط (OK)</div>
+          </div>
+          <div id="touchRipple" class="touch-ripple hidden"></div>
+        </div>
+
+        <div class="row-3">
+          <button class="r-btn nav-pill" data-key="back" type="button">↩ رجوع</button>
+          <button class="r-btn home-pill" data-key="home" type="button">🏠 الرئيسية</button>
+          <button class="r-btn nav-pill" data-key="mute" type="button">🔇 كتم</button>
+        </div>
+
+        <div class="rockers-row">
+          <div class="rocker">
+            <button class="rocker-btn" data-key="volUp" data-repeat="true" type="button">＋</button>
+            <span class="rocker-label">الصوت</span>
+            <button class="rocker-btn" data-key="volDown" data-repeat="true" type="button">－</button>
+          </div>
+          <div class="rocker">
+            <button class="rocker-btn" data-key="chUp" type="button">▲</button>
+            <span class="rocker-label">القناة</span>
+            <button class="rocker-btn" data-key="chDown" type="button">▼</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. تبويب الأرقام والألوان -->
+      <section id="tab-numpad" class="tab-panel">
+        <div class="colors-row" dir="ltr">
+          <button class="r-btn color-btn c-red" data-key="red" type="button" aria-label="أحمر"><span></span></button>
+          <button class="r-btn color-btn c-green" data-key="green" type="button" aria-label="أخضر"><span></span></button>
+          <button class="r-btn color-btn c-yellow" data-key="yellow" type="button" aria-label="أصفر"><span></span></button>
+          <button class="r-btn color-btn c-blue" data-key="blue" type="button" aria-label="أزرق"><span></span></button>
+        </div>
+
+        <div class="numpad-grid" dir="ltr">
+          <button class="r-btn num-btn" data-key="num1" type="button">1</button>
+          <button class="r-btn num-btn" data-key="num2" type="button">2</button>
+          <button class="r-btn num-btn" data-key="num3" type="button">3</button>
+          <button class="r-btn num-btn" data-key="num4" type="button">4</button>
+          <button class="r-btn num-btn" data-key="num5" type="button">5</button>
+          <button class="r-btn num-btn" data-key="num6" type="button">6</button>
+          <button class="r-btn num-btn" data-key="num7" type="button">7</button>
+          <button class="r-btn num-btn" data-key="num8" type="button">8</button>
+          <button class="r-btn num-btn" data-key="num9" type="button">9</button>
+          <button class="r-btn num-sub" data-key="chList" type="button">القنوات</button>
+          <button class="r-btn num-btn" data-key="num0" type="button">0</button>
+          <button class="r-btn num-sub" data-key="back" type="button">↩ رجوع</button>
+        </div>
+      </section>
+
+      <!-- 4. تبويب التطبيقات والإعدادات -->
+      <section id="tab-apps" class="tab-panel">
+        <div class="section-title">تشغيل سريع للتطبيقات على الشاشة</div>
+        <div class="apps-grid">
+          <button class="r-btn app-card app-yt" data-app="youtube" type="button">▶ YouTube</button>
+          <button class="r-btn app-card app-nf" data-app="netflix" type="button">🎬 Netflix</button>
+          <button class="r-btn app-card app-sh" data-app="shahid" type="button">🟢 شاهد Shahid</button>
+          <button class="r-btn app-card app-wi" data-app="watchit" type="button">🟠 واتش إت WATCH IT</button>
+          <button class="r-btn app-card app-osn" data-app="osnplus" type="button">🟣 OSN+</button>
+          <button class="r-btn app-card app-yp" data-app="yangoplay" type="button">🔴 يانغو بلاي</button>
+          <button class="r-btn app-card app-pv" data-app="primeVideo" type="button">💠 Prime Video</button>
+          <button class="r-btn app-card app-br" data-app="browser" type="button">🌐 المتصفح</button>
+        </div>
+
+        <div class="settings-card">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">اسم الشاشة الحالية</div>
+              <div id="currentTvCustomName" class="setting-sub">لم يتم اختيار شاشة بعد</div>
+            </div>
+            <button id="btnRenameActiveTv" class="outline-btn" type="button">✏️ تسمية الشاشة</button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">بروتوكول الاتصال الحالي</div>
+              <div id="currentProtocolLabel" class="setting-sub">لم يتم اختيار شاشة بعد</div>
+            </div>
+            <button id="btnChangeProtocol" class="outline-btn" type="button">تغيير النظام</button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">تشغيل دائم تلقائياً مع فتح الويندوز</div>
+              <div class="setting-sub">يبقي الريموت شغالاً في الخلفية دائماً بدون أوامر</div>
+            </div>
+            <input id="chkAutoStart" type="checkbox" />
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-label">الاهتزاز عند لمس الأزرار</div>
+            <input id="chkHaptic" type="checkbox" checked />
+          </div>
+
+          <button id="btnInstallPwa" class="primary-btn hidden" type="button">
+            📲 تثبيت الريموت كأبلكيشن على الموبايل
+          </button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- نافذة البحث وإضافة الشاشات على الواي فاي -->
+  <div id="sheetDevices" class="modal-backdrop hidden">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3>📺 الاتصال بشاشة على الواي فاي</h3>
+        <button id="btnToggleManual" class="text-btn" type="button">+ إضافة بـ IP</button>
+        <button class="close-x" data-close="sheetDevices" type="button">✕</button>
+      </div>
+
+      <!-- قسم البحث التلقائي -->
+      <div id="autoScanView">
+        <div class="brand-chips">
+          <button class="chip active" data-brand="all" type="button">الكل</button>
+          <button class="chip" data-brand="samsung" type="button">سامسونج</button>
+          <button class="chip" data-brand="toshiba" type="button">توشيبا</button>
+          <button class="chip" data-brand="haier" type="button">هاير</button>
+          <button id="btnRescan" class="chip rescan-chip" type="button">🔄 بحث الآن</button>
+        </div>
+
+        <div id="savedDevicesSection" class="hidden">
+          <div class="list-heading">الشاشات المحفوظة</div>
+          <div id="savedDevicesList"></div>
+        </div>
+
+        <div class="list-heading">
+          <span>الشاشات المكتشفة على الشبكة</span>
+          <span id="scanSpinner" class="scan-badge hidden">جاري الفحص...</span>
+        </div>
+        <div id="discoveredDevicesList"></div>
+      </div>
+
+      <!-- قسم الإضافة اليدوية بالـ IP -->
+      <form id="manualAddForm" class="manual-form hidden">
+        <p class="form-hint">أدخل عنوان IP الشاشة من (إعدادات الشاشة ← الشبكة ← حالة الشبكة):</p>
+        <label>ماركة الشاشة</label>
+        <select id="manBrand">
+          <option value="samsung">سامسونج (Samsung)</option>
+          <option value="toshiba">توشيبا (Toshiba)</option>
+          <option value="haier">هاير (Haier)</option>
+          <option value="generic">شاشة سمارت أخرى</option>
+        </select>
+
+        <label>عنوان IP الشاشة (مطلوب)</label>
+        <input id="manIp" type="text" dir="ltr" placeholder="192.168.1.50" required />
+
+        <label>نظام تشغيل الشاشة</label>
+        <select id="manProtocol">
+          <option value="">اكتشاف تلقائي ذكي للنظام (موصى به)</option>
+          <option value="samsungTizen">Samsung Tizen (شاشات سامسونج 2016+)</option>
+          <option value="androidTvV2">Android TV / Google TV (توشيبا وهاير)</option>
+          <option value="vidaaMqtt">نظام VIDAA (توشيبا / هايسنس)</option>
+          <option value="rokuEcp">نظام Roku TV (توشيبا / هاير)</option>
+          <option value="samsungLegacy">Samsung Legacy (سامسونج قبل 2016)</option>
+          <option value="dlnaUpnp">DLNA / UPnP عام (صوت وميديا)</option>
+        </select>
+
+        <label>اسم الشاشة (اختياري)</label>
+        <input id="manName" type="text" placeholder="مثلاً: شاشة الصالة" />
+
+        <label>عنوان MAC لتشغيل الشاشة وهي مطفية (اختياري)</label>
+        <input id="manMac" type="text" dir="ltr" placeholder="AA:BB:CC:DD:EE:FF" />
+
+        <button id="btnSubmitManual" class="primary-btn" type="submit">اتصال وحفظ الشاشة</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- نافذة كود الـ PIN للاقتران (Android TV / VIDAA) -->
+  <div id="modalPin" class="modal-backdrop hidden">
+    <div class="dialog-card">
+      <h3 id="pinTitle">🔑 كود اقتران الشاشة</h3>
+      <p id="pinDesc" class="form-hint">أدخل الكود الظاهر الآن على شاشة التلفزيون:</p>
+      <input id="inputPin" class="pin-input" type="text" dir="ltr" maxlength="6" placeholder="A1B2C3" autocomplete="off" />
+      <div id="pinError" class="pin-error hidden"></div>
+      <div class="dialog-actions">
+        <button id="btnRefreshPin" class="outline-btn" type="button">🔄 كود جديد</button>
+        <button class="outline-btn" data-close="modalPin" type="button">إلغاء</button>
+        <button id="btnSubmitPin" class="primary-btn" type="button">تأكيد الاقتران</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- نافذة الكيبورد لإرسال نص -->
+  <div id="modalKeyboard" class="modal-backdrop hidden">
+    <div class="dialog-card">
+      <h3>⌨️ إرسال نص للشاشة</h3>
+      <input id="inputKeyboardText" type="text" placeholder="اكتب للبحث في يوتيوب أو المتصفح..." />
+      <div class="dialog-actions">
+        <button class="outline-btn" data-close="modalKeyboard" type="button">إغلاق</button>
+        <button id="btnSendText" class="primary-btn" type="button">إرسال</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- نافذة تغيير البروتوكول -->
+  <div id="modalProtocol" class="modal-backdrop hidden">
+    <div class="dialog-card">
+      <h3>⚙️ اختر نظام تشغيل الشاشة</h3>
+      <div class="protocol-options">
+        <button class="proto-opt" data-proto="androidTvV2" type="button">Android TV / Google TV (توشيبا وهاير)</button>
+        <button class="proto-opt" data-proto="vidaaMqtt" type="button">نظام VIDAA (توشيبا / هايسنس)</button>
+        <button class="proto-opt" data-proto="samsungTizen" type="button">Samsung Tizen (سامسونج 2016+)</button>
+        <button class="proto-opt" data-proto="samsungLegacy" type="button">Samsung Legacy (سامسونج قبل 2016)</button>
+        <button class="proto-opt" data-proto="rokuEcp" type="button">نظام Roku TV</button>
+        <button class="proto-opt" data-proto="dlnaUpnp" type="button">DLNA / UPnP عام (صوت وميديا)</button>
+      </div>
+      <button class="outline-btn full-w" data-close="modalProtocol" type="button">إغلاق</button>
+    </div>
+  </div>
+
+  <!-- نافذة تسمية الشاشة باسم مخصص دائم -->
+  <div id="modalRename" class="modal-backdrop hidden">
+    <div class="dialog-card">
+      <h3>✏️ تسمية الشاشة</h3>
+      <p class="form-hint">اختر اسماً سريعاً أو اكتب الاسم الذي تريده (سيُحفظ بشكل دائم):</p>
+      <div class="preset-names">
+        <button class="chip preset-name-btn" type="button" data-preset="شاشة الصالة">شاشة الصالة</button>
+        <button class="chip preset-name-btn" type="button" data-preset="شاشة غرفة النوم">شاشة غرفة النوم</button>
+        <button class="chip preset-name-btn" type="button" data-preset="شاشة الليفينج">شاشة الليفينج</button>
+        <button class="chip preset-name-btn" type="button" data-preset="شاشة الأطفال">شاشة الأطفال</button>
+        <button class="chip preset-name-btn" type="button" data-preset="شاشة المكتب">شاشة المكتب</button>
+      </div>
+      <input id="inputRenameTv" type="text" placeholder="اكتب اسم الشاشة هنا..." maxlength="40" />
+      <div class="dialog-actions">
+        <button class="outline-btn" data-close="modalRename" type="button">إلغاء</button>
+        <button id="btnSaveRename" class="primary-btn" type="button">حفظ الاسم</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- نافذة فتح التطبيق على الموبايل عبر QR Code -->
+  <div id="modalPhoneQr" class="modal-backdrop hidden">
+    <div class="dialog-card qr-card">
+      <h3>📱 افتح الريموت على موبايلك</h3>
+      <p class="form-hint">امسح الرمز بكاميرا موبايلك (المتصل بنفس الـ Wi-Fi) أو اكتب الرابط في متصفح الموبايل، ثم اختر <b>"الإضافة للشاشة الرئيسية"</b> ليصبح تطبيقاً كاملاً:</p>
+      <div id="qrContainer" class="qr-box"></div>
+      <div id="phoneUrlList" class="url-box" dir="ltr"></div>
+      <button class="primary-btn full-w" data-close="modalPhoneQr" type="button">تم</button>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

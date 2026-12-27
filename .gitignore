@@ -1,0 +1,15 @@
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+.idea/
+*.iml
+*.ipr
+*.iws
+android/.gradle/
+android/local.properties
+ios/Pods/
+ios/.symlinks/
+data/
+node_modules/
