@@ -10,29 +10,61 @@ import 'package:network_info_plus/network_info_plus.dart';
 import '../models/tv_brand.dart';
 import '../models/tv_device.dart';
 
-/// محرك اكتشاف الشاشات الذكية على شبكة الـ Wi-Fi
-/// يجمع بين 3 تقنيات معاً لضمان العثور على شاشات سامسونج وتوشيبا وهاير حتى لو الراوتر يمنع الـ Multicast:
-/// 1. SSDP / UPnP Multicast (239.255.255.250:1900)
+/// محرك اكتشاف الشاشات الذكية الفائق السرعة (~3 ثوانٍ لكامل الشبكة)
+/// يكتشف جميع شاشات سامسونج وتوشيبا وهاير المتعددة على نفس الشبكة في وقت واحد:
+/// 1. SSDP / UPnP Multicast مزدوج الإرسال (239.255.255.250:1900)
 /// 2. mDNS Multicast (_androidtvremote2._tcp.local على 224.0.0.251:5353)
-/// 3. فحص سريع لمنافذ الشبكة المحلية (8001, 8002, 6466, 36669, 8060, 55000)
+/// 3. مسح منافذ الشبكة الكامل (1..254) بدفعات سريعة (32 عنوان × 280ms) دون حجب جلب البيانات
+/// 4. استيراد اختياري للأجهزة المسجلة (حتى المغلقة حالياً) إن وجد جسر محلي على منفذ 3000
 class DiscoveryService {
   static const MethodChannel _multicastChannel =
       MethodChannel('com.smartremote.tv/multicast');
 
   final Map<String, _SsdpMetadata> _ssdpCacheByIp = {};
 
-  /// البحث الشامل عن الشاشات وإرسال كل شاشة فور اكتشافها عبر Stream
+  /// البحث الشامل عن جميع الشاشات وإرسال التحديثات والترقيات (الاسم والموديل والـ MAC) عبر Stream
   Stream<TvDevice> discoverDevices({
-    Duration timeout = const Duration(seconds: 7),
+    Duration timeout = const Duration(seconds: 6),
+    void Function(TvDevice bridgeSavedDevice)? onBridgeSavedDeviceFound,
   }) {
     final controller = StreamController<TvDevice>();
-    final discoveredIds = <String>{};
+    final byIpProto = <String, TvDevice>{};
 
     void emitDevice(TvDevice device) {
-      if (controller.isClosed) return;
-      if (discoveredIds.add(device.id)) {
-        controller.add(device);
+      if (controller.isClosed || device.ip.isEmpty) return;
+      final key = '${device.ip}_${device.protocol.name}';
+      final prev = byIpProto[key];
+
+      if (prev != null) {
+        final mergedMac = device.macAddress ?? prev.macAddress;
+        final betterName = !TvDevice.isGenericFallbackName(device.name)
+            ? device.name
+            : prev.name;
+        final upgraded = prev.copyWith(
+          name: betterName,
+          macAddress: mergedMac,
+          altMacAddress: device.altMacAddress ?? prev.altMacAddress,
+          modelName: device.modelName ?? prev.modelName,
+          port: device.port,
+          upnpRenderingControlUrl:
+              device.upnpRenderingControlUrl ?? prev.upnpRenderingControlUrl,
+          upnpAvTransportUrl:
+              device.upnpAvTransportUrl ?? prev.upnpAvTransportUrl,
+        );
+        final changed = upgraded.id != prev.id ||
+            upgraded.name != prev.name ||
+            upgraded.macAddress != prev.macAddress ||
+            upgraded.modelName != prev.modelName ||
+            upgraded.upnpRenderingControlUrl != prev.upnpRenderingControlUrl;
+        byIpProto[key] = upgraded;
+        if (changed && !controller.isClosed) {
+          controller.add(upgraded);
+        }
+        return;
       }
+
+      byIpProto[key] = device;
+      controller.add(device);
     }
 
     () async {
@@ -41,8 +73,11 @@ class DiscoveryService {
         await Future.wait([
           _runSsdpDiscovery(emitDevice, timeout: timeout),
           _runMdnsAndroidTvDiscovery(emitDevice, timeout: timeout),
-          _runSubnetPortScan(emitDevice),
-        ]).timeout(timeout + const Duration(seconds: 2), onTimeout: () => []);
+          _runSubnetPortScan(
+            emitDevice,
+            onBridgeSavedDeviceFound: onBridgeSavedDeviceFound,
+          ),
+        ]).timeout(const Duration(seconds: 16), onTimeout: () => []);
       } catch (_) {
         // تجاهل أخطاء الشبكة الجزئية لإكمال النتائج المكتشفة
       } finally {
@@ -56,109 +91,149 @@ class DiscoveryService {
     return controller.stream;
   }
 
-  /// فحص عنوان IP محدد يدوياً واكتشاف نوع الشاشة والبروتوكول والـ MAC تلقائياً
+  /// فحص عنوان IP محدد يدوياً واكتشاف نوع الشاشة والبروتوكول والـ MAC بسرعة فائقة (حتى لو الشاشة مغلقة!)
   Future<TvDevice> probeSingleIp(
     String ip, {
     String? customName,
     TvBrand? preferredBrand,
     TvProtocol? forcedProtocol,
+    String? knownMac,
   }) async {
     final cleanIp = ip.trim();
+    final normMac = TvDevice.normalizeMac(knownMac);
 
     if (forcedProtocol != null) {
       if (forcedProtocol == TvProtocol.samsungTizen) {
-        final samsungInfo = await _fetchSamsungApiInfo(cleanIp);
+        final samsungInfo =
+            await _fetchSamsungApiInfo(cleanIp, fallbackMac: normMac);
         if (samsungInfo != null) {
-          return samsungInfo.copyWith(name: customName ?? samsungInfo.name);
+          return samsungInfo.copyWith(
+            name: customName ?? samsungInfo.name,
+            macAddress: normMac ?? samsungInfo.macAddress,
+          );
+        }
+      } else if (forcedProtocol == TvProtocol.vidaaMqtt) {
+        final vidaaInfo =
+            await _fetchVidaaDescriptor(cleanIp, fallbackMac: normMac);
+        if (vidaaInfo != null) {
+          return vidaaInfo.copyWith(
+            name: customName ?? vidaaInfo.name,
+            brand: preferredBrand ?? vidaaInfo.brand,
+            macAddress: normMac ?? vidaaInfo.macAddress,
+          );
         }
       }
+      final b = preferredBrand ?? TvBrand.generic;
       return TvDevice.create(
-        name: customName ??
-            'شاشة ${(preferredBrand ?? TvBrand.generic).arabicName}',
+        name: customName ?? 'شاشة ${b.arabicName} ($cleanIp)',
         ip: cleanIp,
-        brand: preferredBrand ?? TvBrand.generic,
+        brand: b,
         protocol: forcedProtocol,
+        macAddress: normMac,
       );
     }
 
-    // 1. اختبار شاشات سامسونج Tizen (8001 / 8002)
-    final samsungDevice = await _fetchSamsungApiInfo(cleanIp);
-    if (samsungDevice != null) {
-      return customName != null
-          ? samsungDevice.copyWith(name: customName)
-          : samsungDevice;
-    }
+    // فحص جميع منافذ الشاشات بالتوازي في 650ms فقط حتى لا يتأخر التسجيل اليدوي لشاشة مغلقة!
+    final ports = await Future.wait([
+      _isTcpPortOpen(cleanIp, 8001, timeoutMs: 650),
+      _isTcpPortOpen(cleanIp, 8002, timeoutMs: 650),
+      _isTcpPortOpen(cleanIp, 36669, timeoutMs: 650),
+      _isTcpPortOpen(cleanIp, 6466, timeoutMs: 650),
+      _isTcpPortOpen(cleanIp, 8060, timeoutMs: 650),
+      _isTcpPortOpen(cleanIp, 55000, timeoutMs: 650),
+    ]);
 
-    if (await _isTcpPortOpen(cleanIp, 8002)) {
+    if (ports[0] || ports[1]) {
+      final samsungDevice =
+          await _fetchSamsungApiInfo(cleanIp, fallbackMac: normMac);
+      if (samsungDevice != null) {
+        return customName != null
+            ? samsungDevice.copyWith(name: customName)
+            : samsungDevice;
+      }
       return TvDevice.create(
-        name: customName ?? 'شاشة سامسونج الذكية',
+        name: customName ?? 'شاشة سامسونج ($cleanIp)',
         ip: cleanIp,
         brand: TvBrand.samsung,
         protocol: TvProtocol.samsungTizen,
         port: 8002,
+        macAddress: normMac,
       );
     }
 
-    // 2. اختبار شاشات Android TV / Google TV (توشيبا وهاير - منفذ 6466)
-    if (await _isTcpPortOpen(cleanIp, 6466)) {
-      final meta = _ssdpCacheByIp[cleanIp];
-      final brand =
-          preferredBrand ?? meta?.brand ?? TvBrand.toshiba;
+    if (ports[2]) {
+      final vidaa = await _fetchVidaaDescriptor(cleanIp, fallbackMac: normMac);
+      if (vidaa != null) {
+        return vidaa.copyWith(
+          name: customName ?? vidaa.name,
+          brand: preferredBrand == TvBrand.haier ? TvBrand.haier : vidaa.brand,
+        );
+      }
+      final brand = preferredBrand ?? TvBrand.toshiba;
       return TvDevice.create(
-        name: customName ??
-            meta?.friendlyName ??
-            'شاشة ${brand.arabicName} (Android TV)',
+        name: customName ?? 'شاشة ${brand.arabicName} VIDAA ($cleanIp)',
         ip: cleanIp,
         brand: brand,
-        protocol: TvProtocol.androidTvV2,
-        port: 6466,
-        modelName: meta?.modelName,
+        protocol: TvProtocol.vidaaMqtt,
+        port: 36669,
+        macAddress: normMac,
       );
     }
 
-    // 3. اختبار شاشات توشيبا / هايسنس بنظام VIDAA (منفذ MQTT 36669)
-    if (await _isTcpPortOpen(cleanIp, 36669)) {
+    if (ports[3]) {
       final meta = _ssdpCacheByIp[cleanIp];
       final brand = preferredBrand ?? meta?.brand ?? TvBrand.toshiba;
       return TvDevice.create(
         name: customName ??
             meta?.friendlyName ??
-            'شاشة ${brand.arabicName} (VIDAA)',
+            'شاشة ${brand.arabicName} Android TV ($cleanIp)',
         ip: cleanIp,
         brand: brand,
-        protocol: TvProtocol.vidaaMqtt,
-        port: 36669,
+        protocol: TvProtocol.androidTvV2,
+        port: 6466,
+        macAddress: normMac ?? meta?.macAddress,
         modelName: meta?.modelName,
       );
     }
 
-    // 4. اختبار شاشات Roku TV (توشيبا / هاير - منفذ 8060)
-    final rokuDevice =
-        await _fetchRokuInfo(cleanIp, preferredBrand: preferredBrand);
-    if (rokuDevice != null) {
-      return customName != null
-          ? rokuDevice.copyWith(name: customName)
-          : rokuDevice;
+    if (ports[4]) {
+      final rokuDevice = await _fetchRokuInfo(
+        cleanIp,
+        preferredBrand: preferredBrand,
+        fallbackMac: normMac,
+      );
+      if (rokuDevice != null) {
+        return customName != null
+            ? rokuDevice.copyWith(name: customName)
+            : rokuDevice;
+      }
     }
 
-    // 5. اختبار سامسونج القديمة قبل 2016 (منفذ 55000)
-    if (await _isTcpPortOpen(cleanIp, 55000)) {
+    if (ports[5]) {
       return TvDevice.create(
-        name: customName ?? 'شاشة سامسونج (Legacy)',
+        name: customName ?? 'شاشة سامسونج كلاسيك ($cleanIp)',
         ip: cleanIp,
         brand: TvBrand.samsung,
         protocol: TvProtocol.samsungLegacy,
         port: 55000,
+        macAddress: normMac,
       );
     }
 
-    // 6. إذا لم يفتح أي منفذ معروف، نستخدم البروتوكول الافتراضي للماركة المختارة
-    final fallbackBrand = preferredBrand ?? TvBrand.toshiba;
+    // الشاشة مغلقة حالياً — نحفظها فوراً بالبروتوكول الافتراضي المناسب للماركة
+    final fallbackBrand = preferredBrand ?? TvBrand.samsung;
+    final defaultProto = switch (fallbackBrand) {
+      TvBrand.samsung => TvProtocol.samsungTizen,
+      TvBrand.toshiba => TvProtocol.vidaaMqtt,
+      TvBrand.haier => TvProtocol.androidTvV2,
+      TvBrand.generic => TvProtocol.androidTvV2,
+    };
     return TvDevice.create(
       name: customName ?? 'شاشة ${fallbackBrand.arabicName} ($cleanIp)',
       ip: cleanIp,
       brand: fallbackBrand,
-      protocol: fallbackBrand.defaultProtocol,
+      protocol: defaultProto,
+      macAddress: normMac,
     );
   }
 
@@ -177,7 +252,7 @@ class DiscoveryService {
   }
 
   // ---------------------------------------------------------------------------
-  // 1. محرك SSDP / UPnP Multicast
+  // 1. محرك SSDP / UPnP Multicast (مزدوج النبضات لاكتشاف جميع الشاشات بدون فقد حزم UDP)
   // ---------------------------------------------------------------------------
   Future<void> _runSsdpDiscovery(
     void Function(TvDevice) onFound, {
@@ -190,7 +265,9 @@ class DiscoveryService {
       socket.multicastHops = 2;
 
       final multicastAddr = InternetAddress('239.255.255.250');
-      final searchTargets = [
+      const searchTargets = [
+        'ssdp:all',
+        'upnp:rootdevice',
         'urn:samsung.com:device:RemoteControlReceiver:1',
         'urn:dial-multiscreen-org:service:dial:1',
         'urn:schemas-upnp-org:device:MediaRenderer:1',
@@ -215,7 +292,7 @@ class DiscoveryService {
 
         if (locationMatch != null) {
           final locationUrl = locationMatch.group(1)!.trim();
-          if (checkedLocations.add(locationUrl)) {
+          if (checkedLocations.add('$ip|$locationUrl')) {
             pendingTasks.add(
               _inspectSsdpLocation(ip, locationUrl, onFound),
             );
@@ -223,21 +300,28 @@ class DiscoveryService {
         }
       });
 
-      for (final st in searchTargets) {
-        final packet = 'M-SEARCH * HTTP/1.1\r\n'
-            'HOST: 239.255.255.250:1900\r\n'
-            'MAN: "ssdp:discover"\r\n'
-            'MX: 3\r\n'
-            'ST: $st\r\n\r\n';
-        socket.send(utf8.encode(packet), multicastAddr, 1900);
+      void sendAllSearches() {
+        for (final st in searchTargets) {
+          final packet = 'M-SEARCH * HTTP/1.1\r\n'
+              'HOST: 239.255.255.250:1900\r\n'
+              'MAN: "ssdp:discover"\r\n'
+              'MX: 2\r\n'
+              'ST: $st\r\n\r\n';
+          try {
+            socket?.send(utf8.encode(packet), multicastAddr, 1900);
+          } catch (_) {}
+        }
       }
 
+      sendAllSearches();
+      await Future<void>.delayed(const Duration(milliseconds: 750));
+      sendAllSearches();
+
       await Future<void>.delayed(
-        Duration(milliseconds: (timeout.inMilliseconds * 0.65).round()),
+        Duration(milliseconds: (timeout.inMilliseconds * 0.6).round()),
       );
       await Future.wait(pendingTasks);
     } catch (_) {
-      // في حالة حظر SSDP على الشبكة يكمل فحص المنافذ
     } finally {
       socket?.close();
     }
@@ -251,15 +335,32 @@ class DiscoveryService {
     try {
       final uri = Uri.parse(locationUrl);
       final resp =
-          await http.get(uri).timeout(const Duration(milliseconds: 1800));
+          await http.get(uri).timeout(const Duration(milliseconds: 1600));
       if (resp.statusCode != 200) return;
 
       final xml = resp.body;
-      final friendlyName = _extractXmlTag(xml, 'friendlyName') ?? 'شاشة ذكية';
+      final friendlyName =
+          _extractXmlTag(xml, 'friendlyName') ?? 'شاشة ذكية ($ip)';
       final manufacturer = _extractXmlTag(xml, 'manufacturer') ?? '';
-      final modelName = _extractXmlTag(xml, 'modelName');
-      final brand =
-          TvBrand.detectFromText('$friendlyName $manufacturer ${modelName ?? ''}');
+      final modelDesc = _extractXmlTag(xml, 'modelDescription') ?? '';
+      final isVidaaXml =
+          modelDesc.contains('#CAP#') || modelDesc.contains('mqttport=');
+      final boardModel =
+          RegExp(r'model_name=([^\r\n<]+)').firstMatch(modelDesc)?.group(1)?.trim();
+      final modelName = _extractXmlTag(xml, 'modelName') ?? boardModel;
+      final wifiHex =
+          RegExp(r'macWifi=([0-9a-fA-F:]{12,17})').firstMatch(modelDesc)?.group(1);
+      final ethHex =
+          RegExp(r'(?:macEthernet|\bmac)=([0-9a-fA-F:]{12,17})')
+              .firstMatch(modelDesc)
+              ?.group(1);
+
+      var brand = TvBrand.detectFromText(
+        '$friendlyName $manufacturer ${modelName ?? ''}',
+      );
+      if (isVidaaXml && brand == TvBrand.generic) {
+        brand = TvBrand.toshiba;
+      }
 
       final renderingUrl = _extractUpnpControlUrl(
         xml,
@@ -272,62 +373,92 @@ class DiscoveryService {
         'AVTransport',
       );
 
-      _ssdpCacheByIp[ip] = _SsdpMetadata(
+      final prev = _ssdpCacheByIp[ip];
+      final mergedMeta = _SsdpMetadata(
         friendlyName: friendlyName,
-        brand: brand,
-        modelName: modelName,
-        renderingControlUrl: renderingUrl,
-        avTransportUrl: avTransportUrl,
+        brand: brand != TvBrand.generic ? brand : (prev?.brand ?? TvBrand.generic),
+        modelName: modelName ?? prev?.modelName,
+        macAddress: TvDevice.normalizeMac(wifiHex) ??
+            TvDevice.normalizeMac(ethHex) ??
+            prev?.macAddress,
+        altMacAddress: TvDevice.normalizeMac(ethHex) ?? prev?.altMacAddress,
+        renderingControlUrl: renderingUrl ?? prev?.renderingControlUrl,
+        avTransportUrl: avTransportUrl ?? prev?.avTransportUrl,
       );
+      _ssdpCacheByIp[ip] = mergedMeta;
 
-      // تحديد أفضل بروتوكول تحكم كامل للشاشة المكتشفة
-      if (brand == TvBrand.samsung || await _isTcpPortOpen(ip, 8001)) {
-        final samsung = await _fetchSamsungApiInfo(ip);
+      if (brand == TvBrand.samsung ||
+          await _isTcpPortOpen(ip, 8001, timeoutMs: 350) ||
+          await _isTcpPortOpen(ip, 8002, timeoutMs: 350)) {
+        final samsung = await _fetchSamsungApiInfo(
+          ip,
+          fallbackMac: mergedMeta.macAddress,
+        );
         if (samsung != null) {
           onFound(samsung);
           return;
         }
+        if (brand == TvBrand.samsung) {
+          final disp = (modelName != null && !friendlyName.contains(modelName))
+              ? '$friendlyName ($modelName)'
+              : friendlyName;
+          onFound(
+            TvDevice.create(
+              name: disp,
+              ip: ip,
+              brand: TvBrand.samsung,
+              protocol: TvProtocol.samsungTizen,
+              port: 8002,
+              macAddress: mergedMeta.macAddress,
+              modelName: modelName,
+              upnpRenderingControlUrl: mergedMeta.renderingControlUrl,
+              upnpAvTransportUrl: mergedMeta.avTransportUrl,
+            ),
+          );
+          return;
+        }
       }
 
-      if (await _isTcpPortOpen(ip, 6466)) {
+      if (isVidaaXml || await _isTcpPortOpen(ip, 36669, timeoutMs: 350)) {
+        final vidaa = await _fetchVidaaDescriptor(
+          ip,
+          fallbackMac: mergedMeta.macAddress,
+        );
+        if (vidaa != null) {
+          onFound(vidaa);
+          return;
+        }
+      }
+
+      if (await _isTcpPortOpen(ip, 6466, timeoutMs: 350)) {
         onFound(
           TvDevice.create(
-            name: friendlyName,
+            name: (modelName != null && !friendlyName.contains(modelName))
+                ? '$friendlyName ($modelName)'
+                : friendlyName,
             ip: ip,
             brand: brand == TvBrand.generic ? TvBrand.toshiba : brand,
             protocol: TvProtocol.androidTvV2,
             port: 6466,
+            macAddress: mergedMeta.macAddress,
             modelName: modelName,
-            upnpRenderingControlUrl: renderingUrl,
-            upnpAvTransportUrl: avTransportUrl,
+            upnpRenderingControlUrl: mergedMeta.renderingControlUrl,
+            upnpAvTransportUrl: mergedMeta.avTransportUrl,
           ),
         );
         return;
       }
 
-      if (await _isTcpPortOpen(ip, 36669)) {
-        onFound(
-          TvDevice.create(
-            name: friendlyName,
-            ip: ip,
-            brand: brand == TvBrand.generic ? TvBrand.toshiba : brand,
-            protocol: TvProtocol.vidaaMqtt,
-            port: 36669,
-            modelName: modelName,
-            upnpRenderingControlUrl: renderingUrl,
-            upnpAvTransportUrl: avTransportUrl,
-          ),
-        );
-        return;
-      }
-
-      final roku = await _fetchRokuInfo(ip, preferredBrand: brand);
+      final roku = await _fetchRokuInfo(
+        ip,
+        preferredBrand: brand,
+        fallbackMac: mergedMeta.macAddress,
+      );
       if (roku != null) {
         onFound(roku);
         return;
       }
 
-      // إذا كانت شاشة Linux سمارت عادية تدعم DLNA / UPnP (توشيبا أو هاير أو غيرها)
       if (renderingUrl != null || avTransportUrl != null) {
         onFound(
           TvDevice.create(
@@ -336,6 +467,7 @@ class DiscoveryService {
             brand: brand,
             protocol: TvProtocol.dlnaUpnp,
             port: uri.port,
+            macAddress: mergedMeta.macAddress,
             modelName: modelName,
             isPaired: true,
             upnpRenderingControlUrl: renderingUrl,
@@ -373,8 +505,9 @@ class DiscoveryService {
         final senderIp = dg.address.address;
         final asciiPayload = latin1.decode(dg.data);
         if (asciiPayload.contains('_androidtvremote2')) {
+          final meta = _ssdpCacheByIp[senderIp];
           final readableName = _extractReadableMdnsInstanceName(dg.data) ??
-              _ssdpCacheByIp[senderIp]?.friendlyName ??
+              meta?.friendlyName ??
               'شاشة Android TV ($senderIp)';
           final detectedBrand = TvBrand.detectFromText(readableName);
           onFound(
@@ -382,19 +515,19 @@ class DiscoveryService {
               name: readableName,
               ip: senderIp,
               brand: detectedBrand == TvBrand.generic
-                  ? TvBrand.toshiba
+                  ? (meta?.brand ?? TvBrand.toshiba)
                   : detectedBrand,
               protocol: TvProtocol.androidTvV2,
               port: 6466,
+              macAddress: meta?.macAddress,
             ),
           );
         }
       });
 
-      final queryPacket =
-          _buildMdnsPtrQuery('_androidtvremote2._tcp.local');
+      final queryPacket = _buildMdnsPtrQuery('_androidtvremote2._tcp.local');
       socket.send(queryPacket, mdnsGroup, 5353);
-      await Future<void>.delayed(const Duration(milliseconds: 900));
+      await Future<void>.delayed(const Duration(milliseconds: 750));
       socket.send(queryPacket, mdnsGroup, 5353);
       await Future<void>.delayed(
         Duration(milliseconds: (timeout.inMilliseconds * 0.5).round()),
@@ -405,18 +538,17 @@ class DiscoveryService {
     }
   }
 
-  /// بناء حزمة DNS PTR Query قياسية لخدمة mDNS
   Uint8List _buildMdnsPtrQuery(String serviceName) {
     final builder = BytesBuilder();
-    // DNS Header: ID=0x0000, Flags=0x0000, QDCOUNT=1, AN/NS/AR=0
-    builder.add([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    builder.add(
+      [0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    );
     for (final label in serviceName.split('.')) {
       final bytes = utf8.encode(label);
       builder.addByte(bytes.length);
       builder.add(bytes);
     }
-    builder.addByte(0x00); // نهاية الاسم
-    // QTYPE = PTR (0x000C), QCLASS = IN with QU bit (0x0001)
+    builder.addByte(0x00);
     builder.add([0x00, 0x0C, 0x00, 0x01]);
     return builder.toBytes();
   }
@@ -427,7 +559,9 @@ class DiscoveryService {
     if (idx <= 0) return null;
 
     var start = idx - 1;
-    while (start >= 0 && text.codeUnitAt(start) >= 32 && text.codeUnitAt(start) < 127) {
+    while (start >= 0 &&
+        text.codeUnitAt(start) >= 32 &&
+        text.codeUnitAt(start) < 127) {
       start--;
     }
     final candidate = text.substring(start + 1, idx).trim();
@@ -435,101 +569,131 @@ class DiscoveryService {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. فحص منافذ الشبكة المحلية السريع (Subnet TCP Scanner)
+  // 3. مسح منافذ الشبكة الكامل بسرعة ~2.2 ثانية (32 عنوان × 280ms) دون حجب جلب البيانات!
   // ---------------------------------------------------------------------------
-  Future<void> _runSubnetPortScan(void Function(TvDevice) onFound) async {
-    final localIp = await _resolveLocalWifiIp();
-    if (localIp == null) return;
+  Future<void> _runSubnetPortScan(
+    void Function(TvDevice) onFound, {
+    void Function(TvDevice bridgeSavedDevice)? onBridgeSavedDeviceFound,
+  }) async {
+    final localIps = await _resolveLocalWifiIps();
+    if (localIps.isEmpty) return;
 
-    final parts = localIp.split('.');
-    if (parts.length != 4) return;
-    final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
-    final selfHost = int.tryParse(parts[3]) ?? -1;
+    final enrichmentTasks = <Future<void>>[];
+    final scannedPrefixes = <String>{};
 
-    // مسح العناوين على دفعات متوازنة (14 عنوان في كل دفعة) لمنع امتلاء طابور TCP في الموبايل واكتشاف كل شاشات سامسونج وتوشيبا معاً
-    const batchSize = 14;
-    for (var start = 1; start <= 254; start += batchSize) {
-      final end = (start + batchSize - 1).clamp(1, 254);
-      final futures = <Future<void>>[];
-      for (var host = start; host <= end; host++) {
-        if (host == selfHost) continue;
-        final targetIp = '$prefix.$host';
-        futures.add(_probeHostPortsFast(targetIp, onFound));
+    for (final localIp in localIps) {
+      final parts = localIp.split('.');
+      if (parts.length != 4) continue;
+      final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+      if (!scannedPrefixes.add(prefix)) continue;
+
+      final selfHost = int.tryParse(parts[3]) ?? -1;
+
+      const batchSize = 32;
+      for (var start = 2; start <= 254; start += batchSize) {
+        final end = (start + batchSize - 1).clamp(2, 254);
+        final futures = <Future<void>>[];
+        for (var host = start; host <= end; host++) {
+          if (host == selfHost) continue;
+          final targetIp = '$prefix.$host';
+          futures.add(
+            _probeHostPortsFast(
+              targetIp,
+              onFound,
+              enrichmentTasks,
+              onBridgeSavedDeviceFound: onBridgeSavedDeviceFound,
+            ),
+          );
+        }
+        await Future.wait(futures);
       }
-      await Future.wait(futures);
+    }
+
+    if (enrichmentTasks.isNotEmpty) {
+      await Future.wait(enrichmentTasks);
     }
   }
 
   Future<void> _probeHostPortsFast(
     String ip,
     void Function(TvDevice) onFound,
-  ) async {
-    // نفحص أشهر منافذ الشاشات بالتوازي
+    List<Future<void>> enrichmentTasks, {
+    void Function(TvDevice bridgeSavedDevice)? onBridgeSavedDeviceFound,
+  }) async {
     final results = await Future.wait([
-      _isTcpPortOpen(ip, 8001, timeoutMs: 550), // Samsung Tizen HTTP/WS
-      _isTcpPortOpen(ip, 8002, timeoutMs: 550), // Samsung Tizen HTTPS/WSS
-      _isTcpPortOpen(ip, 6466, timeoutMs: 500), // Toshiba & Haier Android TV
-      _isTcpPortOpen(ip, 36669, timeoutMs: 500), // Toshiba VIDAA MQTT
-      _isTcpPortOpen(ip, 8060, timeoutMs: 500), // Toshiba/Haier Roku ECP
-      _isTcpPortOpen(ip, 55000, timeoutMs: 500), // Samsung Legacy
+      _isTcpPortOpen(ip, 8001, timeoutMs: 280), // Samsung Tizen HTTP/WS
+      _isTcpPortOpen(ip, 8002, timeoutMs: 280), // Samsung Tizen HTTPS/WSS
+      _isTcpPortOpen(ip, 6466, timeoutMs: 280), // Toshiba & Haier Android TV
+      _isTcpPortOpen(ip, 36669, timeoutMs: 280), // Toshiba VIDAA MQTT
+      _isTcpPortOpen(ip, 8060, timeoutMs: 280), // Toshiba/Haier Roku ECP
+      _isTcpPortOpen(ip, 55000, timeoutMs: 280), // Samsung Legacy
+      _isTcpPortOpen(ip, 3000, timeoutMs: 260), // Optional Local Bridge Sync
     ]);
 
     if (results[0] || results[1]) {
-      final samsung = await _fetchSamsungApiInfo(ip);
-      if (samsung != null) {
-        onFound(samsung);
-      } else {
-        onFound(
-          TvDevice.create(
-            name: 'شاشة سامسونج ($ip)',
-            ip: ip,
-            brand: TvBrand.samsung,
-            protocol: TvProtocol.samsungTizen,
-            port: 8002,
-          ),
-        );
-      }
+      final meta = _ssdpCacheByIp[ip];
+      onFound(
+        TvDevice.create(
+          name: meta?.friendlyName ?? 'شاشة سامسونج ($ip)',
+          ip: ip,
+          brand: TvBrand.samsung,
+          protocol: TvProtocol.samsungTizen,
+          port: 8002,
+          macAddress: meta?.macAddress,
+          modelName: meta?.modelName,
+        ),
+      );
+      enrichmentTasks.add(
+        _fetchSamsungApiInfo(ip, fallbackMac: meta?.macAddress).then((sam) {
+          if (sam != null) onFound(sam);
+        }),
+      );
     }
 
     if (results[2]) {
       final meta = _ssdpCacheByIp[ip];
-      final brand = meta?.brand == TvBrand.haier
-          ? TvBrand.haier
-          : TvBrand.toshiba;
+      final brand =
+          meta?.brand == TvBrand.haier ? TvBrand.haier : TvBrand.toshiba;
       onFound(
         TvDevice.create(
-          name: meta?.friendlyName ?? 'شاشة Android TV - توشيبا/هاير ($ip)',
+          name: meta?.friendlyName ?? 'شاشة Android TV ($ip)',
           ip: ip,
           brand: brand,
           protocol: TvProtocol.androidTvV2,
           port: 6466,
+          macAddress: meta?.macAddress,
           modelName: meta?.modelName,
         ),
       );
     }
 
     if (results[3]) {
-      final vidaa = await _fetchVidaaDescriptor(ip);
-      if (vidaa != null) {
-        onFound(vidaa);
-      } else {
-        final meta = _ssdpCacheByIp[ip];
-        onFound(
-          TvDevice.create(
-            name: meta?.friendlyName ?? 'شاشة توشيبا VIDAA ($ip)',
-            ip: ip,
-            brand: TvBrand.toshiba,
-            protocol: TvProtocol.vidaaMqtt,
-            port: 36669,
-            modelName: meta?.modelName,
-          ),
-        );
-      }
+      final meta = _ssdpCacheByIp[ip];
+      onFound(
+        TvDevice.create(
+          name: meta?.friendlyName ?? 'شاشة توشيبا VIDAA ($ip)',
+          ip: ip,
+          brand: meta?.brand == TvBrand.haier ? TvBrand.haier : TvBrand.toshiba,
+          protocol: TvProtocol.vidaaMqtt,
+          port: 36669,
+          macAddress: meta?.macAddress,
+          altMacAddress: meta?.altMacAddress,
+          modelName: meta?.modelName,
+        ),
+      );
+      enrichmentTasks.add(
+        _fetchVidaaDescriptor(ip, fallbackMac: meta?.macAddress).then((vidaa) {
+          if (vidaa != null) onFound(vidaa);
+        }),
+      );
     }
 
     if (results[4]) {
-      final roku = await _fetchRokuInfo(ip);
-      if (roku != null) onFound(roku);
+      enrichmentTasks.add(
+        _fetchRokuInfo(ip).then((roku) {
+          if (roku != null) onFound(roku);
+        }),
+      );
     }
 
     if (results[5]) {
@@ -543,36 +707,124 @@ class DiscoveryService {
         ),
       );
     }
+
+    if (results[6] && onBridgeSavedDeviceFound != null) {
+      enrichmentTasks.add(_tryImportSavedFromLocalBridge(ip, onBridgeSavedDeviceFound));
+    }
+  }
+
+  /// استيراد تلقائي لأي شاشات مسجلة مسبقاً على الجسر المحلي (حتى المغلقة في الغرف الأخرى مع عناوين الـ MAC الخاصة بها!)
+  Future<void> _tryImportSavedFromLocalBridge(
+    String bridgeIp,
+    void Function(TvDevice) onBridgeSavedDeviceFound,
+  ) async {
+    try {
+      final resp = await http
+          .get(Uri.parse('http://$bridgeIp:3000/api/state'))
+          .timeout(const Duration(milliseconds: 1400));
+      if (resp.statusCode != 200) return;
+      final json = jsonDecode(resp.body);
+      if (json is! Map<String, dynamic>) return;
+      final list = json['savedDevices'];
+      if (list is! List) return;
+      for (final item in list) {
+        if (item is Map<String, dynamic>) {
+          try {
+            final dev = TvDevice.fromMap(item);
+            if (dev.ip.isNotEmpty) {
+              onBridgeSavedDeviceFound(dev.copyWith(isRegistered: true));
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------
-  // دوال الاستعلام المساعدة (Samsung API / Roku XML / UPnP XML / Wi-Fi IP)
+  // دوال الاستعلام المساعدة (Samsung HTTP 8001 + HTTPS 8002 / VIDAA XML / Roku XML)
   // ---------------------------------------------------------------------------
-  Future<TvDevice?> _fetchSamsungApiInfo(String ip) async {
-    try {
-      final uri = Uri.parse('http://$ip:8001/api/v2/');
-      final resp =
-          await http.get(uri).timeout(const Duration(milliseconds: 1200));
-      if (resp.statusCode != 200) return null;
+  Future<String?> _httpOrHttpsGet(String url, {int timeoutMs = 1800}) async {
+    if (!url.startsWith('https://')) {
+      try {
+        final resp = await http
+            .get(Uri.parse(url))
+            .timeout(Duration(milliseconds: timeoutMs));
+        return resp.statusCode == 200 ? resp.body : null;
+      } catch (_) {
+        return null;
+      }
+    }
 
-      final data = jsonDecode(resp.body) as Map<String, dynamic>;
+    HttpClient? client;
+    try {
+      client = HttpClient()
+        ..connectionTimeout = Duration(milliseconds: timeoutMs)
+        ..badCertificateCallback = (cert, host, port) => true;
+      final req = await client
+          .getUrl(Uri.parse(url))
+          .timeout(Duration(milliseconds: timeoutMs));
+      final res =
+          await req.close().timeout(Duration(milliseconds: timeoutMs));
+      if (res.statusCode != 200) return null;
+      return await res
+          .transform(utf8.decoder)
+          .join()
+          .timeout(Duration(milliseconds: timeoutMs));
+    } catch (_) {
+      return null;
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  Future<TvDevice?> _fetchSamsungApiInfo(
+    String ip, {
+    String? fallbackMac,
+  }) async {
+    try {
+      final results = await Future.wait([
+        _httpOrHttpsGet('http://$ip:8001/api/v2/', timeoutMs: 1800),
+        _httpOrHttpsGet('https://$ip:8002/api/v2/', timeoutMs: 2000),
+      ]);
+      final body = results[0] ?? results[1];
+      if (body == null) return null;
+
+      final data = jsonDecode(body) as Map<String, dynamic>;
       final deviceInfo =
           data['device'] as Map<String, dynamic>? ?? <String, dynamic>{};
-      final rawName =
-          (deviceInfo['name'] as String?) ?? (data['name'] as String?) ?? 'شاشة سامسونج';
-      final modelName = deviceInfo['modelName'] as String?;
+      final meta = _ssdpCacheByIp[ip];
+      final rawName = (deviceInfo['name'] as String?) ??
+          (data['name'] as String?) ??
+          meta?.friendlyName ??
+          'شاشة سامسونج ($ip)';
+      var decodedName = _decodePossibleBase64Name(rawName);
+      final modelName =
+          (deviceInfo['modelName'] as String?) ?? meta?.modelName;
+      if (modelName != null &&
+          modelName.isNotEmpty &&
+          !decodedName.contains(modelName)) {
+        decodedName = '$decodedName ($modelName)';
+      }
+
       final wifiMac = deviceInfo['wifiMac'] as String?;
+      final normMac =
+          TvDevice.normalizeMac((wifiMac != null && wifiMac != 'none') ? wifiMac : null) ??
+              TvDevice.normalizeMac(fallbackMac) ??
+              meta?.macAddress;
       final tokenAuth =
           (deviceInfo['TokenAuthSupport']?.toString() ?? 'true') == 'true';
 
       return TvDevice.create(
-        name: _decodePossibleBase64Name(rawName),
+        name: decodedName,
         ip: ip,
         brand: TvBrand.samsung,
         protocol: TvProtocol.samsungTizen,
         port: tokenAuth ? 8002 : 8001,
-        macAddress: (wifiMac != null && wifiMac != 'none') ? wifiMac : null,
+        macAddress: normMac,
         modelName: modelName,
+        upnpRenderingControlUrl: meta?.renderingControlUrl ??
+            'http://$ip:9197/upnp/control/RenderingControl1',
+        upnpAvTransportUrl: meta?.avTransportUrl,
       );
     } catch (_) {
       return null;
@@ -582,6 +834,7 @@ class DiscoveryService {
   Future<TvDevice?> _fetchRokuInfo(
     String ip, {
     TvBrand? preferredBrand,
+    String? fallbackMac,
   }) async {
     try {
       final uri = Uri.parse('http://$ip:8060/query/device-info');
@@ -592,14 +845,19 @@ class DiscoveryService {
       final xml = resp.body;
       final friendly = _extractXmlTag(xml, 'user-device-name') ??
           _extractXmlTag(xml, 'friendly-device-name') ??
-          'شاشة Roku الذكية';
+          'شاشة Roku ($ip)';
       final vendor = _extractXmlTag(xml, 'vendor-name') ?? '';
       final model = _extractXmlTag(xml, 'model-name');
-      final wifiMac = _extractXmlTag(xml, 'wifi-mac');
-      final detected = TvBrand.detectFromText('$friendly $vendor ${model ?? ''}');
+      final wifiMac =
+          TvDevice.normalizeMac(_extractXmlTag(xml, 'wifi-mac')) ??
+              TvDevice.normalizeMac(fallbackMac);
+      final detected =
+          TvBrand.detectFromText('$friendly $vendor ${model ?? ''}');
 
       return TvDevice.create(
-        name: friendly,
+        name: (model != null && !friendly.contains(model))
+            ? '$friendly ($model)'
+            : friendly,
         ip: ip,
         brand: detected == TvBrand.generic
             ? (preferredBrand ?? TvBrand.toshiba)
@@ -615,60 +873,82 @@ class DiscoveryService {
     }
   }
 
-  Future<TvDevice?> _fetchVidaaDescriptor(String ip) async {
+  Future<TvDevice?> _fetchVidaaDescriptor(
+    String ip, {
+    String? fallbackMac,
+  }) async {
     try {
       final results = await Future.wait([
         http
-            .get(Uri.parse('http://$ip:38400/MediaServer/rendererdevicedesc.xml'))
-            .timeout(const Duration(milliseconds: 1400))
+            .get(
+              Uri.parse('http://$ip:38400/MediaServer/rendererdevicedesc.xml'),
+            )
+            .timeout(const Duration(milliseconds: 1500))
             .then<http.Response?>((r) => r.statusCode == 200 ? r : null)
             .catchError((_) => null),
         http
             .get(Uri.parse('http://$ip:56790/dd.xml'))
-            .timeout(const Duration(milliseconds: 1200))
+            .timeout(const Duration(milliseconds: 1300))
             .then<http.Response?>((r) => r.statusCode == 200 ? r : null)
             .catchError((_) => null),
       ]);
 
       final upnpResp = results[0];
       final dialResp = results[1];
-      if (upnpResp == null && dialResp == null) return null;
+      final meta = _ssdpCacheByIp[ip];
+      if (upnpResp == null && dialResp == null && meta == null) return null;
 
       final xml = upnpResp?.body ?? '';
       final dialXml = dialResp?.body ?? '';
 
-      final friendly =
-          _extractXmlTag(dialXml, 'friendlyName') ?? _extractXmlTag(xml, 'friendlyName');
+      final friendly = _extractXmlTag(dialXml, 'friendlyName') ??
+          _extractXmlTag(xml, 'friendlyName') ??
+          meta?.friendlyName;
       final retailModel = _extractXmlTag(dialXml, 'modelName');
       final boardModel =
           RegExp(r'model_name=([^\r\n<]+)').firstMatch(xml)?.group(1)?.trim();
-      final model = retailModel ?? boardModel;
-      final wifiHex = RegExp(r'macWifi=([0-9a-fA-F]{12})').firstMatch(xml)?.group(1);
-      final ethHex = RegExp(r'\bmac=([0-9a-fA-F]{12})').firstMatch(xml)?.group(1);
+      final model = retailModel ?? boardModel ?? meta?.modelName;
+      final wifiHex =
+          RegExp(r'macWifi=([0-9a-fA-F:]{12,17})').firstMatch(xml)?.group(1);
+      final ethHex = RegExp(r'(?:macEthernet|\bmac)=([0-9a-fA-F:]{12,17})')
+          .firstMatch(xml)
+          ?.group(1);
 
-      String? fmtMac(String? h) {
-        if (h == null || h.length != 12) return null;
-        final up = h.toUpperCase();
-        return List.generate(6, (i) => up.substring(i * 2, i * 2 + 2)).join(':');
-      }
+      final manufacturer = _extractXmlTag(dialXml, 'manufacturer') ??
+          _extractXmlTag(xml, 'manufacturer') ??
+          '';
+      final detected =
+          TvBrand.detectFromText('${friendly ?? ''} $manufacturer ${model ?? ''}');
+      final brand = detected == TvBrand.haier ? TvBrand.haier : TvBrand.toshiba;
+      final brandAr = brand.arabicName;
+
+      final macWifi = TvDevice.normalizeMac(wifiHex) ??
+          TvDevice.normalizeMac(ethHex) ??
+          meta?.macAddress ??
+          TvDevice.normalizeMac(fallbackMac);
+      final macEth = TvDevice.normalizeMac(ethHex) ?? meta?.altMacAddress;
 
       final displayName = (friendly != null && friendly.isNotEmpty)
           ? (model != null && model.isNotEmpty
-              ? 'توشيبا $model ($friendly)'
-              : 'شاشة توشيبا $friendly')
-          : 'شاشة توشيبا VIDAA ($ip)';
+              ? '$brandAr $model ($friendly)'
+              : 'شاشة $brandAr $friendly')
+          : (model != null && model.isNotEmpty
+              ? 'شاشة $brandAr $model ($ip)'
+              : 'شاشة $brandAr VIDAA ($ip)');
 
       return TvDevice.create(
         name: displayName,
         ip: ip,
-        brand: TvBrand.toshiba,
+        brand: brand,
         protocol: TvProtocol.vidaaMqtt,
         port: 36669,
-        macAddress: fmtMac(wifiHex) ?? fmtMac(ethHex),
-        altMacAddress: fmtMac(ethHex),
+        macAddress: macWifi,
+        altMacAddress: macEth,
         modelName: model,
-        upnpRenderingControlUrl: 'http://$ip:38400/upnp/control/mingusrcr',
-        upnpAvTransportUrl: 'http://$ip:38400/upnp/control/mingusavtr',
+        upnpRenderingControlUrl:
+            meta?.renderingControlUrl ?? 'http://$ip:38400/upnp/control/mingusrcr',
+        upnpAvTransportUrl:
+            meta?.avTransportUrl ?? 'http://$ip:38400/upnp/control/mingusavtr',
       );
     } catch (_) {
       return null;
@@ -701,6 +981,7 @@ class DiscoveryService {
   }
 
   String? _extractXmlTag(String xml, String tag) {
+    if (xml.isEmpty) return null;
     final match = RegExp(
       '<$tag[^>]*>([\\s\\S]*?)</$tag>',
       caseSensitive: false,
@@ -734,7 +1015,7 @@ class DiscoveryService {
   Future<bool> _isTcpPortOpen(
     String ip,
     int port, {
-    int timeoutMs = 450,
+    int timeoutMs = 280,
   }) async {
     Socket? socket;
     try {
@@ -751,12 +1032,15 @@ class DiscoveryService {
     }
   }
 
-  Future<String?> _resolveLocalWifiIp() async {
+  /// استخراج عناوين الـ Wi-Fi المحلية مع إعطاء الأولوية لواجهات wlan / en0 وشبكات 192.168.* على شبكات البيانات الخلوية 10.*
+  Future<List<String>> _resolveLocalWifiIps() async {
+    final candidates = <({String ip, int score})>[];
+
     try {
       final info = NetworkInfo();
       final wifiIp = await info.getWifiIP();
       if (wifiIp != null && _isPrivateIpv4(wifiIp)) {
-        return wifiIp;
+        candidates.add((ip: wifiIp, score: 100));
       }
     } catch (_) {}
 
@@ -766,14 +1050,39 @@ class DiscoveryService {
         includeLoopback: false,
       );
       for (final iface in interfaces) {
+        final lower = iface.name.toLowerCase();
+        if (lower.contains('rmnet') ||
+            lower.contains('ccmni') ||
+            lower.contains('pdp_ip') ||
+            lower.contains('tun') ||
+            lower.contains('ppp')) {
+          continue;
+        }
+        final isWifiName = lower.contains('wlan') ||
+            lower.contains('wifi') ||
+            lower.contains('en0') ||
+            lower.contains('eth');
         for (final addr in iface.addresses) {
-          if (_isPrivateIpv4(addr.address)) {
-            return addr.address;
+          final ip = addr.address;
+          if (_isPrivateIpv4(ip)) {
+            var score = isWifiName ? 80 : 30;
+            if (ip.startsWith('192.168.')) score += 15;
+            candidates.add((ip: ip, score: score));
           }
         }
       }
     } catch (_) {}
-    return null;
+
+    candidates.sort((a, b) => b.score.compareTo(a.score));
+    final unique = <String>[];
+    final seenPrefixes = <String>{};
+    for (final c in candidates) {
+      final p = c.ip.split('.');
+      if (p.length == 4 && seenPrefixes.add('${p[0]}.${p[1]}.${p[2]}')) {
+        unique.add(c.ip);
+      }
+    }
+    return unique;
   }
 
   bool _isPrivateIpv4(String ip) {
@@ -787,6 +1096,8 @@ class _SsdpMetadata {
   final String friendlyName;
   final TvBrand brand;
   final String? modelName;
+  final String? macAddress;
+  final String? altMacAddress;
   final String? renderingControlUrl;
   final String? avTransportUrl;
 
@@ -794,6 +1105,8 @@ class _SsdpMetadata {
     required this.friendlyName,
     required this.brand,
     this.modelName,
+    this.macAddress,
+    this.altMacAddress,
     this.renderingControlUrl,
     this.avTransportUrl,
   });

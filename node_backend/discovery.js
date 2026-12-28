@@ -17,6 +17,29 @@ function decodeHtmlEntities(str) {
     .replace(/&gt;/gi, '>');
 }
 
+function normalizeMac(mac) {
+  if (!mac) return null;
+  const hex = String(mac).replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  if (hex.length !== 12 || hex === '000000000000' || hex === 'FFFFFFFFFFFF') return null;
+  return hex.match(/.{2}/g).join(':');
+}
+
+function buildStableDeviceId(ip, protocol, macAddress) {
+  const normMac = normalizeMac(macAddress);
+  if (normMac) {
+    return `mac_${normMac.replace(/:/g, '')}_${protocol}`;
+  }
+  return `${ip}_${protocol}`;
+}
+
+function isGenericFallbackName(name) {
+  if (!name) return true;
+  return (
+    /^شاشة\s+(سامسونج|توشيبا|هاير|ذكية|Android TV|Roku)/i.test(name.trim()) &&
+    /\(\d+\.\d+\.\d+\.\d+\)$/.test(name.trim())
+  );
+}
+
 /**
  * استخراج جميع عناوين الـ Wi-Fi / LAN الخاصة بالجهاز لعرض رابط فتح الريموت على الموبايل وفحص الشبكة
  */
@@ -24,8 +47,9 @@ function getLocalIpv4Addresses() {
   const interfaces = os.networkInterfaces();
   const results = [];
   for (const [name, addrs] of Object.entries(interfaces)) {
+    if (/virtual|vmware|vbox|wsl|hyper-v|loopback|docker|bluetooth/i.test(name)) continue;
     for (const addr of addrs || []) {
-      if (addr.family === 'IPv4' && !addr.internal) {
+      if (addr.family === 'IPv4' && !addr.internal && !addr.address.startsWith('169.254.')) {
         const isWifi = /wi-?fi|wlan|wireless/i.test(name);
         results.push({ name, ip: addr.address, isWifi });
       }
@@ -38,6 +62,7 @@ function getLocalIpv4Addresses() {
 function detectBrandFromText(text) {
   const lower = String(text || '').toLowerCase();
   if (lower.includes('samsung') || lower.includes('tizen')) return 'samsung';
+  if (lower.includes('haier')) return 'haier';
   if (
     lower.includes('toshiba') ||
     lower.includes('regza') ||
@@ -46,30 +71,26 @@ function detectBrandFromText(text) {
   ) {
     return 'toshiba';
   }
-  if (lower.includes('haier')) return 'haier';
   return 'generic';
 }
 
-function formatHexMac(hex12) {
-  const clean = String(hex12 || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
-  return clean.length === 12 ? clean.match(/.{2}/g).join(':') : null;
+function extractXmlTag(xml, tag) {
+  const m = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i').exec(xml);
+  return m ? decodeHtmlEntities(m[1].trim()) : null;
 }
 
 function parseVidaaModelDescription(xml) {
   const desc = extractXmlTag(xml, 'modelDescription') || '';
   if (!desc.includes('#CAP#') && !desc.includes('mqttport=')) return null;
-  const wifiMac = /macWifi=([0-9a-fA-F]{12})/i.exec(desc);
-  const ethMac = /\bmac=([0-9a-fA-F]{12})/i.exec(desc);
+  const wifiMac = /macWifi=([0-9a-fA-F:]{12,17})/i.exec(desc);
+  const ethMac =
+    /macEthernet=([0-9a-fA-F:]{12,17})/i.exec(desc) || /\bmac=([0-9a-fA-F:]{12,17})/i.exec(desc);
   const model = /model_name=([^\r\n<]+)/i.exec(desc);
   return {
-    macWifi: wifiMac ? formatHexMac(wifiMac[1]) : null,
-    macEth: ethMac ? formatHexMac(ethMac[1]) : null,
+    macWifi: wifiMac ? normalizeMac(wifiMac[1]) : null,
+    macEth: ethMac ? normalizeMac(ethMac[1]) : null,
     modelName: model ? model[1].trim() : null,
   };
-}
-function extractXmlTag(xml, tag) {
-  const m = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i').exec(xml);
-  return m ? m[1].trim() : null;
 }
 
 function extractUpnpControlUrl(xml, baseUrl, serviceKeyword) {
@@ -89,10 +110,11 @@ function extractUpnpControlUrl(xml, baseUrl, serviceKeyword) {
   return null;
 }
 
-function httpGetText(urlStr, timeoutMs = 2000) {
-  const mod = urlStr.startsWith('https:') ? https : http;
-  const opts = urlStr.startsWith('https:')
-    ? { timeout: timeoutMs, rejectUnauthorized: false }
+function httpGetText(urlStr, timeoutMs = 1800) {
+  const isHttps = urlStr.startsWith('https:');
+  const mod = isHttps ? https : http;
+  const opts = isHttps
+    ? { timeout: timeoutMs, rejectUnauthorized: false, maxVersion: 'TLSv1.2', minVersion: 'TLSv1' }
     : { timeout: timeoutMs };
   return new Promise((resolve) => {
     try {
@@ -116,7 +138,7 @@ function httpGetText(urlStr, timeoutMs = 2000) {
   });
 }
 
-function isTcpPortOpen(ip, port, timeoutMs = 380) {
+function isTcpPortOpen(ip, port, timeoutMs = 280) {
   return new Promise((resolve) => {
     const sock = new net.Socket();
     let done = false;
@@ -134,32 +156,34 @@ function isTcpPortOpen(ip, port, timeoutMs = 380) {
   });
 }
 
-async function fetchSamsungInfo(ip, fallbackMac = null) {
-  const body =
-    (await httpGetText(`http://${ip}:8001/api/v2/`, 2200)) ||
-    (await httpGetText(`https://${ip}:8002/api/v2/`, 2200));
+async function fetchSamsungInfo(ip, fallbackMac = null, ssdpMeta = null) {
+  const [http8001, https8002] = await Promise.all([
+    httpGetText(`http://${ip}:8001/api/v2/`, 1800),
+    httpGetText(`https://${ip}:8002/api/v2/`, 2000),
+  ]);
+  const body = http8001 || https8002;
   if (!body) return null;
   try {
     const data = JSON.parse(body);
     const dev = data.device || {};
-    let name = dev.name || data.name || `شاشة سامسونج (${ip})`;
+    let name = dev.name || data.name || ssdpMeta?.friendlyName || `شاشة سامسونج (${ip})`;
     if (!name.startsWith('[TV]') && /^[A-Za-z0-9+/=]{8,}$/.test(name) && name.length % 4 === 0) {
       try {
         name = Buffer.from(name, 'base64').toString('utf8');
       } catch (_) {}
     }
     name = decodeHtmlEntities(name).trim();
-    const modelName = dev.modelName || null;
+    const modelName = dev.modelName || ssdpMeta?.modelName || null;
     if (modelName && !name.includes(modelName)) {
       name = `${name} (${modelName})`;
     }
     const tokenAuth = String(dev.TokenAuthSupport ?? 'true') === 'true';
     const wifiMac =
-      dev.wifiMac && dev.wifiMac !== 'none'
-        ? dev.wifiMac.toUpperCase()
-        : fallbackMac;
+      normalizeMac(dev.wifiMac && dev.wifiMac !== 'none' ? dev.wifiMac : null) ||
+      normalizeMac(fallbackMac) ||
+      normalizeMac(ssdpMeta?.macAddress);
     return {
-      id: `${ip}_samsungTizen`,
+      id: buildStableDeviceId(ip, 'samsungTizen', wifiMac),
       name,
       ip,
       port: tokenAuth ? 8002 : 8001,
@@ -167,13 +191,72 @@ async function fetchSamsungInfo(ip, fallbackMac = null) {
       protocol: 'samsungTizen',
       macAddress: wifiMac,
       modelName,
+      upnpRenderingControlUrl:
+        ssdpMeta?.renderingUrl || `http://${ip}:9197/upnp/control/RenderingControl1`,
+      upnpAvTransportUrl: ssdpMeta?.avTransportUrl || null,
     };
   } catch (_) {
     return null;
   }
 }
 
-async function fetchRokuInfo(ip, preferredBrand) {
+async function fetchVidaaInfo(ip, fallbackMac = null, ssdpMeta = null) {
+  const [upnpXml, dialXml] = await Promise.all([
+    httpGetText(`http://${ip}:38400/MediaServer/rendererdevicedesc.xml`, 1500),
+    httpGetText(`http://${ip}:56790/dd.xml`, 1300),
+  ]);
+  if (!upnpXml && !dialXml && !ssdpMeta) return null;
+
+  const caps = upnpXml ? parseVidaaModelDescription(upnpXml) : null;
+  const friendly =
+    (dialXml && extractXmlTag(dialXml, 'friendlyName')) ||
+    (upnpXml && extractXmlTag(upnpXml, 'friendlyName')) ||
+    ssdpMeta?.friendlyName ||
+    null;
+  const retailModel = (dialXml && extractXmlTag(dialXml, 'modelName')) || null;
+  const modelName = retailModel || caps?.modelName || ssdpMeta?.modelName || null;
+  const manufacturer =
+    (dialXml && extractXmlTag(dialXml, 'manufacturer')) ||
+    (upnpXml && extractXmlTag(upnpXml, 'manufacturer')) ||
+    '';
+  const detectedBrand = detectBrandFromText(`${friendly || ''} ${manufacturer} ${modelName || ''}`);
+  const brand = detectedBrand === 'haier' ? 'haier' : 'toshiba';
+  const brandAr = brand === 'haier' ? 'هاير' : 'توشيبا';
+
+  const macWifi =
+    caps?.macWifi ||
+    caps?.macEth ||
+    normalizeMac(ssdpMeta?.macAddress) ||
+    normalizeMac(fallbackMac);
+  const macEth = caps?.macEth || normalizeMac(ssdpMeta?.altMacAddress) || null;
+
+  const displayName = friendly
+    ? modelName
+      ? `${brandAr} ${modelName} (${friendly})`
+      : `شاشة ${brandAr} ${friendly}`
+    : modelName
+    ? `شاشة ${brandAr} ${modelName} (${ip})`
+    : `شاشة ${brandAr} VIDAA (${ip})`;
+
+  return {
+    id: buildStableDeviceId(ip, 'vidaaMqtt', macWifi),
+    name: displayName,
+    ip,
+    port: 36669,
+    brand,
+    protocol: 'vidaaMqtt',
+    modelName,
+    macAddress: macWifi,
+    altMacAddress: macEth,
+    upnpRenderingControlUrl:
+      ssdpMeta?.renderingUrl || `http://${ip}:38400/upnp/control/mingusrcr`,
+    upnpAvTransportUrl:
+      ssdpMeta?.avTransportUrl || `http://${ip}:38400/upnp/control/mingusavtr`,
+    dialAppsUrl: `http://${ip}:56789/apps/`,
+  };
+}
+
+async function fetchRokuInfo(ip, preferredBrand, fallbackMac = null) {
   const xml = await httpGetText(`http://${ip}:8060/query/device-info`, 1200);
   if (!xml) return null;
   const friendly =
@@ -182,11 +265,11 @@ async function fetchRokuInfo(ip, preferredBrand) {
     `شاشة Roku (${ip})`;
   const vendor = extractXmlTag(xml, 'vendor-name') || '';
   const model = extractXmlTag(xml, 'model-name');
-  const mac = extractXmlTag(xml, 'wifi-mac');
+  const mac = normalizeMac(extractXmlTag(xml, 'wifi-mac')) || normalizeMac(fallbackMac);
   const detected = detectBrandFromText(`${friendly} ${vendor} ${model || ''}`);
   return {
-    id: `${ip}_rokuEcp`,
-    name: friendly,
+    id: buildStableDeviceId(ip, 'rokuEcp', mac),
+    name: model && !friendly.includes(model) ? `${friendly} (${model})` : friendly,
     ip,
     port: 8060,
     brand: detected === 'generic' ? preferredBrand || 'toshiba' : detected,
@@ -203,134 +286,202 @@ class DiscoveryEngine {
   }
 
   /**
-   * فحص عنوان IP واحد يدوياً مع اكتشاف نوع الشاشة والبروتوكول تلقائياً
+   * فحص عنوان IP واحد يدوياً مع اكتشاف نوع الشاشة والبروتوكول والـ MAC تلقائياً (سريع حتى لو الشاشة مغلقة!)
    */
-  async probeSingleIp(ip, { customName, preferredBrand = 'samsung', forcedProtocol } = {}) {
+  async probeSingleIp(ip, { customName, preferredBrand = 'samsung', forcedProtocol, knownMac } = {}) {
     const cleanIp = String(ip).trim();
+    const normKnownMac = normalizeMac(knownMac);
+
+    const defaultPorts = {
+      samsungTizen: 8002,
+      samsungLegacy: 55000,
+      androidTvV2: 6466,
+      vidaaMqtt: 36669,
+      rokuEcp: 8060,
+      dlnaUpnp: 1900,
+    };
 
     if (forcedProtocol) {
       if (forcedProtocol === 'samsungTizen') {
-        const sam = await fetchSamsungInfo(cleanIp);
+        const sam = await fetchSamsungInfo(cleanIp, normKnownMac, this.ssdpMetaByIp.get(cleanIp));
         if (sam) {
           if (customName) sam.name = customName;
           return sam;
         }
+      } else if (forcedProtocol === 'vidaaMqtt') {
+        const vidaa = await fetchVidaaInfo(cleanIp, normKnownMac, this.ssdpMetaByIp.get(cleanIp));
+        if (vidaa) {
+          if (customName) vidaa.name = customName;
+          if (preferredBrand && preferredBrand !== 'generic') vidaa.brand = preferredBrand;
+          return vidaa;
+        }
       }
-      const defaultPorts = {
-        samsungTizen: 8002,
-        samsungLegacy: 55000,
-        androidTvV2: 6466,
-        vidaaMqtt: 36669,
-        rokuEcp: 8060,
-        dlnaUpnp: 1900,
-      };
+      const brandLabels = { samsung: 'سامسونج', toshiba: 'توشيبا', haier: 'هاير', generic: 'ذكية' };
       return {
-        id: `${cleanIp}_${forcedProtocol}`,
-        name: customName || `شاشة (${cleanIp})`,
+        id: buildStableDeviceId(cleanIp, forcedProtocol, normKnownMac),
+        name: customName || `شاشة ${brandLabels[preferredBrand] || 'ذكية'} (${cleanIp})`,
         ip: cleanIp,
         port: defaultPorts[forcedProtocol] || 8002,
         brand: preferredBrand,
         protocol: forcedProtocol,
+        macAddress: normKnownMac,
       };
     }
 
-    const samsung = await fetchSamsungInfo(cleanIp);
-    if (samsung) {
-      if (customName) samsung.name = customName;
-      return samsung;
-    }
+    // فحص جميع منافذ التحكم بالتوازي في 650ms فقط حتى لا يتأخر الحفظ اليدوي لشاشة مغلقة!
+    const [p8001, p8002, p6466, p36669, p8060, p55000] = await Promise.all([
+      isTcpPortOpen(cleanIp, 8001, 650),
+      isTcpPortOpen(cleanIp, 8002, 650),
+      isTcpPortOpen(cleanIp, 6466, 650),
+      isTcpPortOpen(cleanIp, 36669, 650),
+      isTcpPortOpen(cleanIp, 8060, 650),
+      isTcpPortOpen(cleanIp, 55000, 650),
+    ]);
 
-    if (await isTcpPortOpen(cleanIp, 8002, 550)) {
+    if (p8001 || p8002) {
+      const samsung = await fetchSamsungInfo(cleanIp, normKnownMac, this.ssdpMetaByIp.get(cleanIp));
+      if (samsung) {
+        if (customName) samsung.name = customName;
+        return samsung;
+      }
       return {
-        id: `${cleanIp}_samsungTizen`,
+        id: buildStableDeviceId(cleanIp, 'samsungTizen', normKnownMac),
         name: customName || `شاشة سامسونج (${cleanIp})`,
         ip: cleanIp,
         port: 8002,
         brand: 'samsung',
         protocol: 'samsungTizen',
+        macAddress: normKnownMac,
       };
     }
 
-    if (await isTcpPortOpen(cleanIp, 6466, 550)) {
+    if (p36669) {
+      const vidaa = await fetchVidaaInfo(cleanIp, normKnownMac, this.ssdpMetaByIp.get(cleanIp));
+      if (vidaa) {
+        if (customName) vidaa.name = customName;
+        if (preferredBrand === 'haier') vidaa.brand = 'haier';
+        return vidaa;
+      }
+      return {
+        id: buildStableDeviceId(cleanIp, 'vidaaMqtt', normKnownMac),
+        name: customName || `شاشة توشيبا VIDAA (${cleanIp})`,
+        ip: cleanIp,
+        port: 36669,
+        brand: preferredBrand === 'haier' ? 'haier' : 'toshiba',
+        protocol: 'vidaaMqtt',
+        macAddress: normKnownMac,
+      };
+    }
+
+    if (p6466) {
       const meta = this.ssdpMetaByIp.get(cleanIp);
       const brand =
-        preferredBrand !== 'generic'
+        preferredBrand && preferredBrand !== 'generic'
           ? preferredBrand
           : meta?.brand && meta.brand !== 'generic'
           ? meta.brand
           : 'toshiba';
       return {
-        id: `${cleanIp}_androidTvV2`,
+        id: buildStableDeviceId(cleanIp, 'androidTvV2', normKnownMac || meta?.macAddress),
         name: customName || meta?.friendlyName || `شاشة Android TV (${cleanIp})`,
         ip: cleanIp,
         port: 6466,
         brand,
         protocol: 'androidTvV2',
+        macAddress: normKnownMac || normalizeMac(meta?.macAddress),
         modelName: meta?.modelName || null,
       };
     }
 
-    if (await isTcpPortOpen(cleanIp, 36669, 550)) {
-      const meta = this.ssdpMetaByIp.get(cleanIp);
-      return {
-        id: `${cleanIp}_vidaaMqtt`,
-        name: customName || meta?.friendlyName || `شاشة توشيبا VIDAA (${cleanIp})`,
-        ip: cleanIp,
-        port: 36669,
-        brand: preferredBrand || meta?.brand || 'toshiba',
-        protocol: 'vidaaMqtt',
-        modelName: meta?.modelName || null,
-      };
+    if (p8060) {
+      const roku = await fetchRokuInfo(cleanIp, preferredBrand, normKnownMac);
+      if (roku) {
+        if (customName) roku.name = customName;
+        return roku;
+      }
     }
 
-    const roku = await fetchRokuInfo(cleanIp, preferredBrand);
-    if (roku) {
-      if (customName) roku.name = customName;
-      return roku;
-    }
-
-    if (await isTcpPortOpen(cleanIp, 55000, 550)) {
+    if (p55000) {
       return {
-        id: `${cleanIp}_samsungLegacy`,
+        id: buildStableDeviceId(cleanIp, 'samsungLegacy', normKnownMac),
         name: customName || `شاشة سامسونج كلاسيك (${cleanIp})`,
         ip: cleanIp,
         port: 55000,
         brand: 'samsung',
         protocol: 'samsungLegacy',
+        macAddress: normKnownMac,
       };
     }
 
-    const fallbackProtocol =
-      preferredBrand === 'samsung' ? 'samsungTizen' : 'androidTvV2';
+    // الشاشة مغلقة حالياً — نحفظها بالبروتوكول الافتراضي المناسب للماركة المختارة
+    const defaultProtoByBrand = {
+      samsung: 'samsungTizen',
+      toshiba: 'vidaaMqtt',
+      haier: 'androidTvV2',
+      generic: 'androidTvV2',
+    };
+    const fallbackProtocol = defaultProtoByBrand[preferredBrand] || 'androidTvV2';
+    const brandLabels = { samsung: 'سامسونج', toshiba: 'توشيبا', haier: 'هاير', generic: 'ذكية' };
     return {
-      id: `${cleanIp}_${fallbackProtocol}`,
-      name: customName || `شاشة (${cleanIp})`,
+      id: buildStableDeviceId(cleanIp, fallbackProtocol, normKnownMac),
+      name: customName || `شاشة ${brandLabels[preferredBrand] || 'ذكية'} (${cleanIp})`,
       ip: cleanIp,
-      port: fallbackProtocol === 'samsungTizen' ? 8002 : 6466,
+      port: defaultPorts[fallbackProtocol] || 8002,
       brand: preferredBrand || 'toshiba',
       protocol: fallbackProtocol,
+      macAddress: normKnownMac,
     };
   }
 
   /**
-   * بحث شامل على شبكة الواي فاي عبر SSDP + mDNS + فحص المنافذ السريع
+   * بحث فائق السرعة (~3 ثوانٍ لكامل الشبكة) يكتشف جميع الشاشات من نفس الماركة معاً
    */
-  async scanNetwork(onFound, timeoutMs = 5500) {
-    const seen = new Map();
+  async scanNetwork(onFound, timeoutMs = 4500) {
+    const byIpProto = new Map();
+
     const emit = (dev) => {
-      if (!dev || !dev.id) return;
-      const prev = seen.get(dev.id);
+      if (!dev || !dev.ip || !dev.protocol) return;
+      const normMac = normalizeMac(dev.macAddress);
+      const normalized = {
+        ...dev,
+        macAddress: normMac,
+        altMacAddress: normalizeMac(dev.altMacAddress),
+        id: buildStableDeviceId(dev.ip, dev.protocol, normMac),
+      };
+
+      const key = `${normalized.ip}_${normalized.protocol}`;
+      const prev = byIpProto.get(key);
       if (prev) {
-        // ترقية بيانات الشاشة إذا وصلت تفاصيل SSDP أدق (الاسم الحقيقي أو الـ MAC) بعد فحص المنافذ السريع
-        if ((!prev.macAddress && dev.macAddress) || prev.name.includes('(') && !dev.name.includes('(')) {
-          const merged = { ...prev, ...dev };
-          seen.set(dev.id, merged);
-          onFound(merged);
-        }
+        const mergedMac = normalized.macAddress || prev.macAddress;
+        const chooseName = !isGenericFallbackName(normalized.name)
+          ? normalized.name
+          : prev.name || normalized.name;
+        const upgraded = {
+          ...prev,
+          ...normalized,
+          name: chooseName,
+          macAddress: mergedMac,
+          altMacAddress: normalized.altMacAddress || prev.altMacAddress,
+          modelName: normalized.modelName || prev.modelName,
+          upnpRenderingControlUrl:
+            normalized.upnpRenderingControlUrl || prev.upnpRenderingControlUrl,
+          upnpAvTransportUrl: normalized.upnpAvTransportUrl || prev.upnpAvTransportUrl,
+          dialAppsUrl: normalized.dialAppsUrl || prev.dialAppsUrl,
+          id: buildStableDeviceId(normalized.ip, normalized.protocol, mergedMac),
+        };
+        const changed =
+          upgraded.id !== prev.id ||
+          upgraded.name !== prev.name ||
+          upgraded.macAddress !== prev.macAddress ||
+          upgraded.modelName !== prev.modelName ||
+          upgraded.upnpRenderingControlUrl !== prev.upnpRenderingControlUrl;
+        byIpProto.set(key, upgraded);
+        if (changed) onFound(upgraded);
         return;
       }
-      seen.set(dev.id, dev);
-      onFound(dev);
+
+      byIpProto.set(key, normalized);
+      onFound(normalized);
     };
 
     await Promise.allSettled([
@@ -356,15 +507,18 @@ class DiscoveryEngine {
         const locMatch = /^LOCATION:\s*(.+)$/im.exec(text);
         if (locMatch) {
           const url = locMatch[1].trim();
-          if (!checkedUrls.has(url)) {
-            checkedUrls.add(url);
+          const key = `${rinfo.address}|${url}`;
+          if (!checkedUrls.has(key)) {
+            checkedUrls.add(key);
             tasks.push(this._inspectSsdpLocation(rinfo.address, url, onFound));
           }
         }
       });
 
-      sock.bind(0, () => {
+      const sendSearches = () => {
         const targets = [
+          'ssdp:all',
+          'upnp:rootdevice',
           'urn:samsung.com:device:RemoteControlReceiver:1',
           'urn:dial-multiscreen-org:service:dial:1',
           'urn:schemas-upnp-org:device:MediaRenderer:1',
@@ -372,17 +526,24 @@ class DiscoveryEngine {
         ];
         for (const st of targets) {
           const pkt = Buffer.from(
-            `M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: ${st}\r\n\r\n`
+            `M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ${st}\r\n\r\n`
           );
-          sock.send(pkt, 1900, '239.255.255.250');
+          try {
+            sock.send(pkt, 1900, '239.255.255.250');
+          } catch (_) {}
         }
+      };
+
+      sock.bind(0, () => {
+        sendSearches();
+        setTimeout(sendSearches, 750);
       });
 
       setTimeout(async () => {
         try { sock.close(); } catch (_) {}
         await Promise.allSettled(tasks);
         resolve();
-      }, Math.round(timeoutMs * 0.65));
+      }, Math.round(timeoutMs * 0.72));
     });
   }
 
@@ -394,71 +555,91 @@ class DiscoveryEngine {
     const manufacturer = extractXmlTag(xml, 'manufacturer') || '';
     const vidaaCaps = parseVidaaModelDescription(xml);
     const modelName = vidaaCaps?.modelName || extractXmlTag(xml, 'modelName');
-    const brand = vidaaCaps
-      ? 'toshiba'
-      : detectBrandFromText(`${friendlyName} ${manufacturer} ${modelName || ''}`);
+    const detected = detectBrandFromText(`${friendlyName} ${manufacturer} ${modelName || ''}`);
+    const brand = vidaaCaps ? (detected === 'haier' ? 'haier' : 'toshiba') : detected;
     const renderingUrl = extractUpnpControlUrl(xml, locationUrl, 'RenderingControl');
     const avTransportUrl = extractUpnpControlUrl(xml, locationUrl, 'AVTransport');
 
-    this.ssdpMetaByIp.set(ip, {
-      friendlyName,
-      brand,
-      modelName,
-      macAddress: vidaaCaps?.macWifi || vidaaCaps?.macEth || null,
-      altMacAddress: vidaaCaps?.macEth || null,
-      renderingUrl,
-      avTransportUrl,
-    });
+    const prevMeta = this.ssdpMetaByIp.get(ip) || {};
+    const mergedMeta = {
+      friendlyName: friendlyName || prevMeta.friendlyName,
+      brand: brand !== 'generic' ? brand : prevMeta.brand || 'generic',
+      modelName: modelName || prevMeta.modelName,
+      macAddress: vidaaCaps?.macWifi || vidaaCaps?.macEth || prevMeta.macAddress || null,
+      altMacAddress: vidaaCaps?.macEth || prevMeta.altMacAddress || null,
+      renderingUrl: renderingUrl || prevMeta.renderingUrl,
+      avTransportUrl: avTransportUrl || prevMeta.avTransportUrl,
+    };
+    this.ssdpMetaByIp.set(ip, mergedMeta);
 
-    if (brand === 'samsung' || (await isTcpPortOpen(ip, 8001, 400))) {
-      const sam = await fetchSamsungInfo(ip);
+    if (
+      brand === 'samsung' ||
+      (await isTcpPortOpen(ip, 8001, 350)) ||
+      (await isTcpPortOpen(ip, 8002, 350))
+    ) {
+      const sam = await fetchSamsungInfo(ip, mergedMeta.macAddress, mergedMeta);
       if (sam) return onFound(sam);
+      // عدم إسقاط شاشة سامسونج أبداً حتى لو تأخر رد منفذ 8001 لحظياً!
+      if (brand === 'samsung') {
+        const dispName =
+          modelName && !friendlyName.includes(modelName)
+            ? `${friendlyName} (${modelName})`
+            : friendlyName;
+        return onFound({
+          id: buildStableDeviceId(ip, 'samsungTizen', mergedMeta.macAddress),
+          name: dispName,
+          ip,
+          port: 8002,
+          brand: 'samsung',
+          protocol: 'samsungTizen',
+          modelName,
+          macAddress: mergedMeta.macAddress,
+          upnpRenderingControlUrl: mergedMeta.renderingUrl,
+          upnpAvTransportUrl: mergedMeta.avTransportUrl,
+        });
+      }
     }
 
-    if (await isTcpPortOpen(ip, 6466, 400)) {
+    if (vidaaCaps || (await isTcpPortOpen(ip, 36669, 350))) {
+      const vidaa = await fetchVidaaInfo(ip, mergedMeta.macAddress, mergedMeta);
+      if (vidaa) return onFound(vidaa);
+    }
+
+    if (await isTcpPortOpen(ip, 6466, 350)) {
       return onFound({
-        id: `${ip}_androidTvV2`,
-        name: friendlyName,
+        id: buildStableDeviceId(ip, 'androidTvV2', mergedMeta.macAddress),
+        name:
+          modelName && !friendlyName.includes(modelName)
+            ? `${friendlyName} (${modelName})`
+            : friendlyName,
         ip,
         port: 6466,
         brand: brand === 'generic' ? 'toshiba' : brand,
         protocol: 'androidTvV2',
         modelName,
-        upnpRenderingControlUrl: renderingUrl,
-        upnpAvTransportUrl: avTransportUrl,
+        macAddress: mergedMeta.macAddress,
+        upnpRenderingControlUrl: mergedMeta.renderingUrl,
+        upnpAvTransportUrl: mergedMeta.avTransportUrl,
       });
     }
 
-    if (await isTcpPortOpen(ip, 36669, 400)) {
-      return onFound({
-        id: `${ip}_vidaaMqtt`,
-        name: vidaaCaps ? `شاشة توشيبا ${friendlyName}` : friendlyName,
-        ip,
-        port: 36669,
-        brand: brand === 'generic' ? 'toshiba' : brand,
-        protocol: 'vidaaMqtt',
-        modelName,
-        macAddress: vidaaCaps?.macWifi || vidaaCaps?.macEth || null,
-        altMacAddress: vidaaCaps?.macEth || null,
-        upnpRenderingControlUrl: renderingUrl,
-        upnpAvTransportUrl: avTransportUrl,
-      });
-    }
-
-    const roku = await fetchRokuInfo(ip, brand);
+    const roku = await fetchRokuInfo(ip, brand, mergedMeta.macAddress);
     if (roku) return onFound(roku);
 
     if (renderingUrl || avTransportUrl) {
       let port = 1900;
-      try { port = Number(new URL(locationUrl).port) || 1900; } catch (_) {}
+      try {
+        port = Number(new URL(locationUrl).port) || 1900;
+      } catch (_) {}
       onFound({
-        id: `${ip}_dlnaUpnp`,
+        id: buildStableDeviceId(ip, 'dlnaUpnp', mergedMeta.macAddress),
         name: friendlyName,
         ip,
         port,
         brand,
         protocol: 'dlnaUpnp',
         modelName,
+        macAddress: mergedMeta.macAddress,
         isPaired: true,
         upnpRenderingControlUrl: renderingUrl,
         upnpAvTransportUrl: avTransportUrl,
@@ -491,28 +672,29 @@ class DiscoveryEngine {
         const name = instanceName || meta?.friendlyName || `شاشة Android TV (${ip})`;
         const detected = detectBrandFromText(name);
         onFound({
-          id: `${ip}_androidTvV2`,
+          id: buildStableDeviceId(ip, 'androidTvV2', meta?.macAddress),
           name,
           ip,
           port: 6466,
-          brand: detected === 'generic' ? 'toshiba' : detected,
+          brand: detected === 'generic' ? meta?.brand || 'toshiba' : detected,
           protocol: 'androidTvV2',
+          macAddress: meta?.macAddress || null,
         });
       });
 
       sock.bind(0, () => {
         try { sock.addMembership('224.0.0.251'); } catch (_) {}
         const query = this._buildMdnsPtrQuery('_androidtvremote2._tcp.local');
-        sock.send(query, 5353, '224.0.0.251');
+        try { sock.send(query, 5353, '224.0.0.251'); } catch (_) {}
         setTimeout(() => {
           try { sock.send(query, 5353, '224.0.0.251'); } catch (_) {}
-        }, 800);
+        }, 700);
       });
 
       setTimeout(() => {
         try { sock.close(); } catch (_) {}
         resolve();
-      }, Math.round(timeoutMs * 0.55));
+      }, Math.round(timeoutMs * 0.6));
     });
   }
 
@@ -530,81 +712,69 @@ class DiscoveryEngine {
     const addrs = getLocalIpv4Addresses();
     if (!addrs.length) return;
 
-    // مسح جميع شبكات الـ IPv4 المتصلة بها بطاقات الشبكة
+    const enrichmentTasks = [];
+
     for (const iface of addrs) {
       const parts = iface.ip.split('.');
       if (parts.length !== 4) continue;
       const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
       const selfHost = Number(parts[3]);
 
-      // المرحلة 1: تنشيط جدول الـ ARP عبر حزم UDP خفيفة لا تستهلك طابور TCP في ويندوز
-      const arpMap = await this._warmupAndReadArp(prefix);
+      const arpMap = this._readArpMap(prefix);
       const aliveIps = [...arpMap.keys()].filter((ip) => ip !== iface.ip && !ip.endsWith('.1'));
 
-      // فحص الأجهزة الحية المؤكدة أولاً بدقة عالية ومهلة مريحة (1400ms) وبـ 4 أجهزة في الدفعة فقط
-      for (let i = 0; i < aliveIps.length; i += 4) {
-        const slice = aliveIps.slice(i, i + 4);
+      // 1. فحص فوري للأجهزة الموجودة في جدول ARP أولاً (خلال < 400ms)
+      if (aliveIps.length > 0) {
         await Promise.all(
-          slice.map((ip) => this._probeHostFast(ip, onFound, 1400, arpMap.get(ip)))
+          aliveIps.map((ip) =>
+            this._probeHostFast(ip, onFound, 450, arpMap.get(ip), enrichmentTasks)
+          )
         );
       }
 
-      // المرحلة 2: فحص احتياطي هادئ لبقية العناوين (8 عناوين في الدفعة لعدم خنق طابور TCP في ويندوز)
+      // 2. مسح كامل الـ 254 عنوان في ~2.2 ثانية فقط (32 عنوان في الدفعة × 280ms) دون انتظار طلبات HTTP البطيئة داخل حلقة الفحص!
       const scannedSet = new Set(aliveIps);
       const remaining = [];
       for (let h = 2; h <= 254; h++) {
         const ip = `${prefix}.${h}`;
         if (h !== selfHost && !scannedSet.has(ip)) remaining.push(ip);
       }
-      for (let i = 0; i < remaining.length; i += 10) {
-        const slice = remaining.slice(i, i + 10);
-        await Promise.all(slice.map((ip) => this._probeHostFast(ip, onFound, 550, null)));
+
+      const batchSize = 32;
+      for (let i = 0; i < remaining.length; i += batchSize) {
+        const slice = remaining.slice(i, i + batchSize);
+        await Promise.all(
+          slice.map((ip) => this._probeHostFast(ip, onFound, 280, null, enrichmentTasks))
+        );
       }
+
+      // بعد انتهاء المسح ربما امتلأ جدول ARP بعناوين الـ MAC الجديدة للشاشات المكتشفة
+      await Promise.allSettled(enrichmentTasks);
     }
   }
 
-  async _warmupAndReadArp(prefix) {
+  _readArpMap(prefix) {
     const arpMap = new Map();
-    await new Promise((resolve) => {
-      const sock = dgram.createSocket('udp4');
-      const pkt = Buffer.from(
-        'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n'
-      );
-      sock.on('error', () => {
-        try { sock.close(); } catch (_) {}
-        resolve();
-      });
-      sock.bind(0, async () => {
-        for (let i = 1; i <= 254; i++) {
-          sock.send(pkt, 1900, `${prefix}.${i}`);
-          if (i % 32 === 0) await new Promise((r) => setTimeout(r, 20));
-        }
-        setTimeout(() => {
-          try { sock.close(); } catch (_) {}
-          resolve();
-        }, 550);
-      });
-    });
-
     try {
       const out = execSync('arp -a').toString('utf8');
       const escapedPrefix = prefix.replace(/\./g, '\\.');
       const re = new RegExp(
-        `(${escapedPrefix}\\.\\d+)\\s+([0-9a-f]{2}(?:-[0-9a-f]{2}){5})\\s+dynamic`,
+        `(${escapedPrefix}\\.\\d+)\\s+([0-9a-f]{2}(?:[-:][0-9a-f]{2}){5})`,
         'gi'
       );
       let m;
       while ((m = re.exec(out)) !== null) {
-        if (!m[1].endsWith('.255')) {
-          arpMap.set(m[1], m[2].replace(/-/g, ':').toUpperCase());
+        const ip = m[1];
+        const mac = normalizeMac(m[2]);
+        if (!ip.endsWith('.255') && mac) {
+          arpMap.set(ip, mac);
         }
       }
     } catch (_) {}
-
     return arpMap;
   }
 
-  async _probeHostFast(ip, onFound, timeoutMs = 900, knownMac = null) {
+  async _probeHostFast(ip, onFound, timeoutMs = 280, knownMac = null, enrichmentTasks = []) {
     const [p8001, p8002, p6466, p36669, p8060, p55000] = await Promise.all([
       isTcpPortOpen(ip, 8001, timeoutMs),
       isTcpPortOpen(ip, 8002, timeoutMs),
@@ -615,61 +785,95 @@ class DiscoveryEngine {
     ]);
 
     if (p8001 || p8002) {
-      const sam = await fetchSamsungInfo(ip, knownMac);
-      onFound(
-        sam || {
-          id: `${ip}_samsungTizen`,
-          name: `شاشة سامسونج (${ip})`,
-          ip,
-          port: 8002,
-          brand: 'samsung',
-          protocol: 'samsungTizen',
-          macAddress: knownMac,
-        }
+      const mac = knownMac || this._lookupSingleArpMac(ip);
+      onFound({
+        id: buildStableDeviceId(ip, 'samsungTizen', mac),
+        name: `شاشة سامسونج (${ip})`,
+        ip,
+        port: 8002,
+        brand: 'samsung',
+        protocol: 'samsungTizen',
+        macAddress: mac,
+      });
+      enrichmentTasks.push(
+        fetchSamsungInfo(ip, mac, this.ssdpMetaByIp.get(ip)).then((sam) => {
+          if (sam) onFound(sam);
+        })
       );
     }
+
     if (p6466) {
+      const mac = knownMac || this._lookupSingleArpMac(ip);
       const meta = this.ssdpMetaByIp.get(ip);
       onFound({
-        id: `${ip}_androidTvV2`,
-        name: meta?.friendlyName || `شاشة Android TV - توشيبا/هاير (${ip})`,
+        id: buildStableDeviceId(ip, 'androidTvV2', mac || meta?.macAddress),
+        name: meta?.friendlyName || `شاشة Android TV (${ip})`,
         ip,
         port: 6466,
         brand: meta?.brand === 'haier' ? 'haier' : 'toshiba',
         protocol: 'androidTvV2',
-        macAddress: knownMac,
+        macAddress: mac || meta?.macAddress || null,
         modelName: meta?.modelName || null,
       });
     }
+
     if (p36669) {
+      const mac = knownMac || this._lookupSingleArpMac(ip);
       const meta = this.ssdpMetaByIp.get(ip);
       onFound({
-        id: `${ip}_vidaaMqtt`,
+        id: buildStableDeviceId(ip, 'vidaaMqtt', meta?.macAddress || mac),
         name: meta?.friendlyName || `شاشة توشيبا VIDAA (${ip})`,
         ip,
         port: 36669,
-        brand: 'toshiba',
+        brand: meta?.brand === 'haier' ? 'haier' : 'toshiba',
         protocol: 'vidaaMqtt',
-        macAddress: meta?.macAddress || knownMac,
+        macAddress: meta?.macAddress || mac,
         altMacAddress: meta?.altMacAddress || null,
       });
+      enrichmentTasks.push(
+        fetchVidaaInfo(ip, mac, meta).then((vidaa) => {
+          if (vidaa) onFound(vidaa);
+        })
+      );
     }
+
     if (p8060) {
-      const roku = await fetchRokuInfo(ip);
-      if (roku) onFound(roku);
+      const mac = knownMac || this._lookupSingleArpMac(ip);
+      enrichmentTasks.push(
+        fetchRokuInfo(ip, null, mac).then((roku) => {
+          if (roku) onFound(roku);
+        })
+      );
     }
+
     if (p55000) {
+      const mac = knownMac || this._lookupSingleArpMac(ip);
       onFound({
-        id: `${ip}_samsungLegacy`,
+        id: buildStableDeviceId(ip, 'samsungLegacy', mac),
         name: `شاشة سامسونج كلاسيك (${ip})`,
         ip,
         port: 55000,
         brand: 'samsung',
         protocol: 'samsungLegacy',
-        macAddress: knownMac,
+        macAddress: mac,
       });
     }
   }
+
+  _lookupSingleArpMac(ip) {
+    const parts = ip.split('.');
+    if (parts.length !== 4) return null;
+    const map = this._readArpMap(`${parts[0]}.${parts[1]}.${parts[2]}`);
+    return map.get(ip) || null;
+  }
 }
 
-module.exports = { DiscoveryEngine, getLocalIpv4Addresses, fetchSamsungInfo };
+module.exports = {
+  DiscoveryEngine,
+  getLocalIpv4Addresses,
+  fetchSamsungInfo,
+  fetchVidaaInfo,
+  normalizeMac,
+  buildStableDeviceId,
+  isGenericFallbackName,
+};

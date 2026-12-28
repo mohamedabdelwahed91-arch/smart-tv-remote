@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
 const path = require('path');
 const http = require('http');
 const { EventEmitter } = require('events');
@@ -795,8 +796,18 @@ class VidaaMqttDriver extends EventEmitter {
         clearInterval(this._wakeReconnectTimer);
         return;
       }
-      const ok = await this._tryMqtt(true);
-      if (ok) {
+      const portOpen = await new Promise((resolve) => {
+        const s = net.connect({ host: this.device.ip, port: this.device.port || 36669 }, () => {
+          s.destroy();
+          resolve(true);
+        });
+        s.setTimeout(900, () => {
+          s.destroy();
+          resolve(false);
+        });
+        s.on('error', () => resolve(false));
+      });
+      if (portOpen) {
         clearInterval(this._wakeReconnectTimer);
         this.connect();
       }

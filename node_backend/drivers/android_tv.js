@@ -16,6 +16,7 @@ const ANDROID_KEY_CODES = {
   menu: 82,
   info: 165,
   guide: 172,
+  subtitle: 175,
   up: 19,
   down: 20,
   left: 21,
@@ -512,6 +513,23 @@ class AndroidTvDriver extends EventEmitter {
     } else {
       this._setState('error', 'لم تقبل الشاشة الكود. أعد الاتصال وأدخل الكود الجديد.');
     }
+  }
+
+  async requestNewPin() {
+    this.device.isPaired = false;
+    this.emit('deviceUpdated', this.device);
+    await this._startPairing();
+  }
+
+  async changeSource(sourceKey) {
+    const map = { tv: 170, hdmi1: 243, hdmi2: 244, hdmi3: 245, av: 247 };
+    const code = map[sourceKey];
+    if (!code) return this.sendKey('source');
+    if (!this.remoteSocket || this.state !== 'connected') {
+      await this.connect();
+      if (this.state !== 'connected') return;
+    }
+    this.remoteSocket.write(buildRemoteKeyInject(code));
   }
 
   async sendKey(key) {

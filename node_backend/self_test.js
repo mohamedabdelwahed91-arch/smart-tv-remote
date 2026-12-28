@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 
@@ -143,36 +145,124 @@ async function runTests() {
   assert.ok(qr && qr.startsWith('<svg') && qr.includes('<rect'));
   console.log('✔ QR Code SVG Generator OK');
 
-  // 7. اختبار تشغيل السيرفر الرئيسي وفحص صفحات الـ PWA والـ API
-  startServer(3099);
-  await new Promise((r) => setTimeout(r, 250));
+  // 7. اختبار تشغيل السيرفر الرئيسي وتسجيل أكثر من شاشة من نفس الماركة بشكل دائم (مع حماية ملف البيانات الأصلي)
+  const savedFilePath = path.join(__dirname, '..', 'data', 'saved_tvs.json');
+  const backupJson = fs.existsSync(savedFilePath) ? fs.readFileSync(savedFilePath, 'utf8') : null;
 
-  const fetchLocal = (p) =>
-    new Promise((resolve, reject) => {
-      http
-        .get(`http://127.0.0.1:3099${p}`, (res) => {
-          const chunks = [];
-          res.on('data', (c) => chunks.push(c));
-          res.on('end', () =>
-            resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') })
-          );
-        })
-        .on('error', reject);
+  try {
+    startServer(3099);
+    await new Promise((r) => setTimeout(r, 250));
+
+    const fetchLocal = (p) =>
+      new Promise((resolve, reject) => {
+        http
+          .get(`http://127.0.0.1:3099${p}`, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () =>
+              resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') })
+            );
+          })
+          .on('error', reject);
+      });
+
+    const postLocal = (p, payload) =>
+      new Promise((resolve, reject) => {
+        const data = Buffer.from(JSON.stringify(payload), 'utf8');
+        const req = http.request(
+          `http://127.0.0.1:3099${p}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': data.length,
+            },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode,
+                json: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+              })
+            );
+          }
+        );
+        req.on('error', reject);
+        req.write(data);
+        req.end();
+      });
+
+    const home = await fetchLocal('/');
+    assert.strictEqual(home.status, 200);
+    assert.ok(home.body.includes('ريموت الشاشات الذكي'));
+    assert.ok(home.body.includes('quickSavedBar'));
+
+    const manifest = await fetchLocal('/manifest.json');
+    assert.strictEqual(manifest.status, 200);
+
+    // تسجيل شاشتين سامسونج مختلفتين في الغرف + شاشة هاير مغلقة والتأكد من حفظهم الدائم معاً بدون تداخل
+    const addSam1 = await postLocal('/api/add-manual', {
+      brand: 'samsung',
+      ip: '192.168.99.10',
+      protocol: 'samsungTizen',
+      name: 'سامسونج الصالة',
+      macAddress: 'AA:BB:CC:00:00:01',
+      saveOnly: true,
     });
+    assert.strictEqual(addSam1.json.ok, true);
 
-  const home = await fetchLocal('/');
-  assert.strictEqual(home.status, 200);
-  assert.ok(home.body.includes('ريموت الشاشات الذكي'));
+    const addSam2 = await postLocal('/api/add-manual', {
+      brand: 'samsung',
+      ip: '192.168.99.20',
+      protocol: 'samsungTizen',
+      name: 'سامسونج غرفة النوم',
+      macAddress: 'AA:BB:CC:00:00:02',
+      saveOnly: true,
+    });
+    assert.strictEqual(addSam2.json.ok, true);
 
-  const manifest = await fetchLocal('/manifest.json');
-  assert.strictEqual(manifest.status, 200);
+    const addHaier = await postLocal('/api/add-manual', {
+      brand: 'haier',
+      ip: '192.168.99.30',
+      protocol: 'androidTvV2',
+      name: 'هاير غرفة الأطفال',
+      macAddress: 'AA:BB:CC:00:00:03',
+      saveOnly: true,
+    });
+    assert.strictEqual(addHaier.json.ok, true);
 
-  const apiState = await fetchLocal('/api/state');
-  assert.strictEqual(apiState.status, 200);
-  const parsedState = JSON.parse(apiState.body);
-  assert.ok(Array.isArray(parsedState.savedDevices));
+    // محاكاة تغيير الراوتر لـ IP شاشة سامسونج الصالة إلى 192.168.99.20 (نفس الـ IP القديم لغرفة النوم!)
+    const dhcpUpdate = await postLocal('/api/register-device', {
+      device: {
+        ip: '192.168.99.55',
+        protocol: 'samsungTizen',
+        brand: 'samsung',
+        name: 'شاشة سامسونج (192.168.99.55)',
+        macAddress: 'AA:BB:CC:00:00:01',
+      },
+      connectNow: false,
+    });
+    assert.strictEqual(dhcpUpdate.json.ok, true);
+    assert.strictEqual(dhcpUpdate.json.device.name, 'سامسونج الصالة');
+    assert.strictEqual(dhcpUpdate.json.device.ip, '192.168.99.55');
 
-  server.close();
+    const apiState = await fetchLocal('/api/state');
+    assert.strictEqual(apiState.status, 200);
+    const parsedState = JSON.parse(apiState.body);
+    const names = parsedState.savedDevices.map((d) => d.name);
+    assert.ok(names.includes('سامسونج الصالة'));
+    assert.ok(names.includes('سامسونج غرفة النوم'));
+    assert.ok(names.includes('هاير غرفة الأطفال'));
+
+    server.close();
+    console.log('✔ Multi-TV Same-Brand Permanent Registration, Offline Save & DHCP MAC-Tracking OK');
+  } finally {
+    if (backupJson !== null) {
+      fs.writeFileSync(savedFilePath, backupJson, 'utf8');
+    }
+  }
   console.log('✔ HTTP Server, PWA Assets & REST API OK');
   console.log('\n🎉 ALL AUTOMATED TESTS PASSED SUCCESSFULLY!');
   process.exit(0);

@@ -33,6 +33,7 @@ const ROKU_KEYS = {
   menu: 'Info',
   info: 'Info',
   guide: 'Guide',
+  subtitle: 'Info',
   chList: 'Guide',
   up: 'Up',
   down: 'Down',

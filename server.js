@@ -1,13 +1,18 @@
 'use strict';
 
 const fs = require('fs');
-const os = require('os');
 const net = require('net');
 const path = require('path');
 const http = require('http');
 const { execSync } = require('child_process');
 
-const { DiscoveryEngine, getLocalIpv4Addresses } = require('./node_backend/discovery');
+const {
+  DiscoveryEngine,
+  getLocalIpv4Addresses,
+  normalizeMac,
+  buildStableDeviceId,
+  isGenericFallbackName,
+} = require('./node_backend/discovery');
 const { generateQrSvg } = require('./node_backend/qr_svg');
 const { SamsungTizenDriver } = require('./node_backend/drivers/samsung_tizen');
 const { SamsungLegacyDriver } = require('./node_backend/drivers/samsung_legacy');
@@ -37,7 +42,8 @@ const STARTUP_VBS_PATH =
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------------------------------------------------------------------------
-// الحالة المركزية + حوض الاتصالات الدائمة بكل الشاشات (Persistent Driver Pool)
+// سجل الأجهزة الدائم (Permanent Registered TVs) + حوض الاتصالات المتزامنة
+// يدعم عدداً غير محدود من الشاشات من نفس الماركة (سامسونج 1، سامسونج 2، توشيبا، هاير...)
 // ---------------------------------------------------------------------------
 const discovery = new DiscoveryEngine();
 let savedDevices = [];
@@ -85,20 +91,195 @@ function getActiveState() {
   return deviceStates.get(activeDevice.id) || { state: 'disconnected', error: null };
 }
 
+/**
+ * مطابقة ذكية تعتمد على عنوان الـ MAC أولاً لمنع تداخل شاشتين من نفس الماركة حتى لو الراوتر بدّل عناوين الـ IP بينهما!
+ */
+function findMatchingSavedIndex(candidate) {
+  if (!candidate) return -1;
+  const candMac = normalizeMac(candidate.macAddress);
+  const candAltMac = normalizeMac(candidate.altMacAddress);
+
+  // 1. المطابقة القطعية بعنوان الـ MAC الفيزيائي للشاشة
+  if (candMac || candAltMac) {
+    const byMac = savedDevices.findIndex((s) => {
+      const sMac = normalizeMac(s.macAddress);
+      const sAlt = normalizeMac(s.altMacAddress);
+      return (
+        (candMac && (candMac === sMac || candMac === sAlt)) ||
+        (candAltMac && (candAltMac === sMac || candAltMac === sAlt))
+      );
+    });
+    if (byMac >= 0) return byMac;
+  }
+
+  // 2. المطابقة بمعرف الشاشة الثابت (id) بشرط عدم تعارض الـ MAC بين شاشتين مختلفتين!
+  if (candidate.id) {
+    const byId = savedDevices.findIndex((s) => {
+      if (s.id !== candidate.id) return false;
+      const sMac = normalizeMac(s.macAddress);
+      if (candMac && sMac && candMac !== sMac) return false;
+      return true;
+    });
+    if (byId >= 0) return byId;
+  }
+
+  // 3. المطابقة بـ IP + Protocol فقط إذا لم يكن لأحدهما MAC معروف مختلف (مثلاً شاشة سُجلت يدوياً بالـ IP وهي مغلقة ثم فُتحت)
+  if (candidate.ip && candidate.protocol) {
+    const byIp = savedDevices.findIndex((s) => {
+      if (s.ip !== candidate.ip || s.protocol !== candidate.protocol) return false;
+      const sMac = normalizeMac(s.macAddress);
+      if (candMac && sMac && candMac !== sMac) return false;
+      return true;
+    });
+    if (byIp >= 0) return byIp;
+  }
+
+  return -1;
+}
+
+/**
+ * دمج بيانات الشاشة المسجلة دائماً مع أحدث بيانات الشبكة الحية دون فقدان التوكن أو الاسم أو الـ IP الجديد!
+ */
+function mergeSavedWithIncoming(existing, incoming, { forceRename = false } = {}) {
+  const mergedMac = normalizeMac(incoming.macAddress) || normalizeMac(existing.macAddress);
+  const mergedAltMac =
+    normalizeMac(incoming.altMacAddress) || normalizeMac(existing.altMacAddress);
+  const protocol = incoming.protocol || existing.protocol;
+  const liveIp = incoming.ip || existing.ip;
+  const stableId = buildStableDeviceId(liveIp, protocol, mergedMac);
+
+  let chosenName = existing.name;
+  if (forceRename && incoming.name) {
+    chosenName = incoming.name;
+  } else if (!existing.userRenamed) {
+    if (incoming.name && !isGenericFallbackName(incoming.name)) {
+      chosenName = incoming.name;
+    } else if (!chosenName) {
+      chosenName = incoming.name;
+    }
+  }
+
+  const chosenBrand = existing.userEditedBrand
+    ? existing.brand
+    : incoming.brand && incoming.brand !== 'generic'
+    ? incoming.brand
+    : existing.brand || 'samsung';
+
+  const ipChanged = existing.ip && liveIp && existing.ip !== liveIp;
+
+  return {
+    ...existing,
+    ...incoming,
+    id: stableId,
+    ip: liveIp,
+    port: incoming.port || existing.port,
+    protocol,
+    brand: chosenBrand,
+    name: chosenName,
+    room: incoming.room !== undefined ? incoming.room : existing.room || null,
+    userRenamed: Boolean(existing.userRenamed || incoming.userRenamed || forceRename),
+    userEditedBrand: Boolean(existing.userEditedBrand || incoming.userEditedBrand),
+    macAddress: mergedMac,
+    altMacAddress: mergedAltMac,
+    modelName: incoming.modelName || existing.modelName || null,
+    pairingToken:
+      incoming.pairingToken !== undefined
+        ? incoming.pairingToken || existing.pairingToken || null
+        : existing.pairingToken || null,
+    isPaired:
+      incoming.isPaired !== undefined
+        ? Boolean(incoming.isPaired || existing.isPaired)
+        : Boolean(existing.isPaired),
+    isRegistered: true,
+    upnpRenderingControlUrl: ipChanged
+      ? incoming.upnpRenderingControlUrl || null
+      : incoming.upnpRenderingControlUrl || existing.upnpRenderingControlUrl || null,
+    upnpAvTransportUrl: ipChanged
+      ? incoming.upnpAvTransportUrl || null
+      : incoming.upnpAvTransportUrl || existing.upnpAvTransportUrl || null,
+    dialAppsUrl: ipChanged
+      ? incoming.dialAppsUrl || null
+      : incoming.dialAppsUrl || existing.dialAppsUrl || null,
+  };
+}
+
+function migrateDriverKey(oldId, newDevice) {
+  if (!oldId || oldId === newDevice.id) return;
+  const drv = driverPool.get(oldId);
+  const st = deviceStates.get(oldId);
+  if (drv) {
+    driverPool.delete(oldId);
+    drv.device = { ...drv.device, ...newDevice };
+    driverPool.set(newDevice.id, drv);
+  }
+  if (st) {
+    deviceStates.delete(oldId);
+    deviceStates.set(newDevice.id, st);
+  }
+  if (activeDevice?.id === oldId) {
+    activeDevice = newDevice;
+  }
+}
+
 function loadSavedState() {
   if (!fs.existsSync(SAVED_FILE)) return;
   try {
     const data = JSON.parse(fs.readFileSync(SAVED_FILE, 'utf8'));
-    savedDevices = Array.isArray(data.savedDevices) ? data.savedDevices : [];
+    const rawList = Array.isArray(data.savedDevices) ? data.savedDevices : [];
+    const migrated = [];
 
-    // تحديد الشاشة النشطة الأخيرة
+    for (const raw of rawList) {
+      if (!raw || !raw.ip || !raw.protocol) continue;
+      const normMac = normalizeMac(raw.macAddress);
+      const stableId = buildStableDeviceId(raw.ip, raw.protocol, normMac);
+      let prettyName = raw.name;
+      if (
+        !raw.userRenamed &&
+        raw.protocol === 'vidaaMqtt' &&
+        raw.modelName &&
+        isGenericFallbackName(raw.name)
+      ) {
+        prettyName = `توشيبا ${raw.modelName}`;
+      }
+      const cleanDev = {
+        ...raw,
+        id: stableId,
+        name: prettyName,
+        macAddress: normMac,
+        altMacAddress: normalizeMac(raw.altMacAddress),
+        isRegistered: true,
+      };
+      // منع أي تكرار لنفس الـ MAC
+      const dupIdx = migrated.findIndex(
+        (m) =>
+          (normMac && m.macAddress === normMac) ||
+          m.id === cleanDev.id
+      );
+      if (dupIdx >= 0) {
+        migrated[dupIdx] = mergeSavedWithIncoming(migrated[dupIdx], cleanDev);
+      } else {
+        migrated.push(cleanDev);
+      }
+    }
+
+    savedDevices = migrated;
+
     if (data.lastDeviceId) {
-      activeDevice = savedDevices.find((d) => d.id === data.lastDeviceId) || savedDevices[0] || null;
+      activeDevice =
+        savedDevices.find(
+          (d) =>
+            d.id === data.lastDeviceId ||
+            `${d.ip}_${d.protocol}` === data.lastDeviceId
+        ) ||
+        savedDevices[0] ||
+        null;
     } else {
       activeDevice = savedDevices[0] || null;
     }
 
-    // الاتصال التلقائي الدائم بجميع الشاشات المقترنة المحفوظة عند بدء التشغيل!
+    persistState();
+
+    // الاتصال التلقائي الدائم بجميع الشاشات المسجلة عند بدء التشغيل!
     setTimeout(() => {
       for (const dev of savedDevices) {
         if (dev.isPaired || dev.id === activeDevice?.id) {
@@ -126,27 +307,49 @@ function persistState() {
   } catch (_) {}
 }
 
-function upsertSavedDevice(dev) {
-  const idx = savedDevices.findIndex((d) => d.id === dev.id);
+/**
+ * تسجيل / تحديث شاشة في سجل الأجهزة الدائم (أجهزتي المسجلة)
+ */
+function upsertSavedDevice(dev, { forceRename = false } = {}) {
+  const idx = findMatchingSavedIndex(dev);
+  let result;
+
   if (idx >= 0) {
-    const existing = savedDevices[idx];
-    const keepName = existing.userRenamed && !dev._forceRename ? existing.name : dev.name || existing.name;
-    const cleaned = { ...existing, ...dev, name: keepName };
-    delete cleaned._forceRename;
-    if (existing.userRenamed) cleaned.userRenamed = true;
-    savedDevices[idx] = cleaned;
-    if (activeDevice?.id === cleaned.id) {
-      activeDevice = cleaned;
+    const prev = savedDevices[idx];
+    const oldId = prev.id;
+    result = mergeSavedWithIncoming(prev, dev, { forceRename });
+    delete result._forceRename;
+    savedDevices[idx] = result;
+    migrateDriverKey(oldId, result);
+    if (activeDevice?.id === result.id) {
+      activeDevice = result;
     }
-    // تحديث كائن الشاشة في القائمة المكتشفة أيضاً
-    const dIdx = discoveredDevices.findIndex((d) => d.id === cleaned.id);
-    if (dIdx >= 0) discoveredDevices[dIdx] = { ...discoveredDevices[dIdx], ...cleaned };
   } else {
-    const cleaned = { ...dev };
-    delete cleaned._forceRename;
-    savedDevices.unshift(cleaned);
+    const normMac = normalizeMac(dev.macAddress);
+    result = {
+      ...dev,
+      id: buildStableDeviceId(dev.ip, dev.protocol, normMac),
+      macAddress: normMac,
+      altMacAddress: normalizeMac(dev.altMacAddress),
+      isRegistered: true,
+    };
+    delete result._forceRename;
+    savedDevices.push(result);
   }
+
+  // مزامنة القائمة المكتشفة إن وجدت
+  const dIdx = discoveredDevices.findIndex(
+    (d) =>
+      d.id === result.id ||
+      (result.macAddress && normalizeMac(d.macAddress) === result.macAddress) ||
+      (d.ip === result.ip && d.protocol === result.protocol)
+  );
+  if (dIdx >= 0) {
+    discoveredDevices[dIdx] = { ...discoveredDevices[dIdx], ...result };
+  }
+
   persistState();
+  return result;
 }
 
 function getPhoneUrls() {
@@ -220,27 +423,23 @@ function createDriver(device) {
 /**
  * فتح اتصال دائم بالشاشة والاحتفاظ به في driverPool دون قطع اتصال الشاشات الأخرى!
  */
-async function ensurePersistentConnection(rawDevice, { forceReconnect = false, silentBackground = false } = {}) {
-  const saved = savedDevices.find((d) => d.id === rawDevice.id);
-  const target = saved
-    ? {
-        ...rawDevice,
-        ...saved,
-        name: saved.userRenamed ? saved.name : rawDevice.name || saved.name,
-        pairingToken: saved.pairingToken || rawDevice.pairingToken,
-        isPaired: Boolean(saved.isPaired || rawDevice.isPaired),
-        macAddress: saved.macAddress || rawDevice.macAddress,
-        altMacAddress: saved.altMacAddress || rawDevice.altMacAddress,
-      }
-    : rawDevice;
-
-  upsertSavedDevice(target);
+async function ensurePersistentConnection(
+  rawDevice,
+  { forceReconnect = false, silentBackground = false } = {}
+) {
+  const target = upsertSavedDevice(rawDevice);
 
   let driver = driverPool.get(target.id);
   const currentSt = deviceStates.get(target.id)?.state;
 
-  // إذا كانت الشاشة متصلة بالفعل في الحوض الدائم لا نعيد الاتصال من الصفر! Switching فوري 0ms!
-  if (driver && !forceReconnect && (currentSt === 'connected' || currentSt === 'connecting' || currentSt === 'awaitingPin' || currentSt === 'awaitingTvApproval')) {
+  if (
+    driver &&
+    !forceReconnect &&
+    (currentSt === 'connected' ||
+      currentSt === 'connecting' ||
+      currentSt === 'awaitingPin' ||
+      currentSt === 'awaitingTvApproval')
+  ) {
     driver.device = { ...driver.device, ...target };
     broadcastState();
     return driver;
@@ -252,12 +451,11 @@ async function ensurePersistentConnection(rawDevice, { forceReconnect = false, s
     driverPool.delete(target.id);
   }
 
-  // في فحص الخلفية الصامت نتأكد أولاً أن منفذ الشاشة مفتوح حتى لا نظهر رسائل خطأ لشاشة مغلقة
   if (silentBackground) {
-    const portToProbe = target.protocol === 'samsungTizen' ? 8001 : target.port;
+    const portToProbe = target.protocol === 'samsungTizen' ? 8002 : target.port;
     const reachable =
-      (await quickTcpCheck(target.ip, portToProbe, 750)) ||
-      (target.protocol === 'samsungTizen' && (await quickTcpCheck(target.ip, 8002, 750)));
+      (await quickTcpCheck(target.ip, portToProbe, 700)) ||
+      (target.protocol === 'samsungTizen' && (await quickTcpCheck(target.ip, 8001, 700)));
     if (!reachable) {
       deviceStates.set(target.id, { state: 'disconnected', error: null });
       broadcastState();
@@ -271,7 +469,8 @@ async function ensurePersistentConnection(rawDevice, { forceReconnect = false, s
   broadcastState();
 
   driver.on('state', ({ state, error }) => {
-    deviceStates.set(target.id, {
+    const curId = driver.device?.id || target.id;
+    deviceStates.set(curId, {
       state,
       error: silentBackground && state === 'error' ? null : error || null,
     });
@@ -279,7 +478,10 @@ async function ensurePersistentConnection(rawDevice, { forceReconnect = false, s
   });
 
   driver.on('deviceUpdated', (updated) => {
-    upsertSavedDevice(updated);
+    const oldId = driver.device?.id || target.id;
+    const saved = upsertSavedDevice(updated);
+    driver.device = { ...driver.device, ...saved };
+    migrateDriverKey(oldId, saved);
     broadcastState();
   });
 
@@ -288,11 +490,11 @@ async function ensurePersistentConnection(rawDevice, { forceReconnect = false, s
 }
 
 async function selectAndConnectDevice(rawDevice, { forceReconnect = false } = {}) {
-  const saved = savedDevices.find((d) => d.id === rawDevice.id);
-  activeDevice = saved || rawDevice;
+  const registered = upsertSavedDevice(rawDevice);
+  activeDevice = registered;
   persistState();
   broadcastState();
-  await ensurePersistentConnection(activeDevice, { forceReconnect, silentBackground: false });
+  await ensurePersistentConnection(registered, { forceReconnect, silentBackground: false });
 }
 
 function quickTcpCheck(ip, port, timeoutMs = 700) {
@@ -309,55 +511,49 @@ function quickTcpCheck(ip, port, timeoutMs = 700) {
   });
 }
 
-/**
- * مراقب الاتصال الدائم في الخلفية (كل 12 ثانية):
- * 1. يتتبع عنوان الـ MAC في جدول الـ ARP لتحديث الـ IP تلقائياً لو الراوتر غيره!
- * 2. يعيد الاتصال تلقائياً بأي شاشة مقترنة بمجرد فتحها بدون أي تدخل من المستخدم!
- */
 function readArpMacToIpMap() {
   const macToIp = new Map();
   try {
     const out = execSync('arp -a').toString('utf8');
-    const re = /(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f]{2}(?:-[0-9a-f]{2}){5})\s+dynamic/gi;
+    const re = /(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f]{2}(?:[-:][0-9a-f]{2}){5})/gi;
     let m;
     while ((m = re.exec(out)) !== null) {
       const ip = m[1];
-      const mac = m[2].replace(/-/g, ':').toUpperCase();
-      if (!ip.endsWith('.255')) macToIp.set(mac, ip);
+      const mac = normalizeMac(m[2]);
+      if (!ip.endsWith('.255') && mac) macToIp.set(mac, ip);
     }
   } catch (_) {}
   return macToIp;
 }
 
+// مراقب الاتصال الدائم في الخلفية كل 12 ثانية لجميع الشاشات المسجلة (حتى لو أكثر من شاشة سامسونج وتوشيبا معاً!)
 setInterval(async () => {
   if (savedDevices.length === 0) return;
   const macToIp = readArpMacToIpMap();
 
   for (const dev of [...savedDevices]) {
-    // 1. فحص إذا تغير عنوان IP الشاشة في الراوتر بناءً على عنوان الـ MAC الثابت
-    const knownMac = dev.macAddress?.toUpperCase();
+    const knownMac = normalizeMac(dev.macAddress);
     const arpIp = knownMac ? macToIp.get(knownMac) : null;
     if (arpIp && arpIp !== dev.ip) {
-      const oldId = dev.id;
-      const newId = `${arpIp}_${dev.protocol}`;
-      const oldDriver = driverPool.get(oldId);
-      if (oldDriver) {
-        oldDriver.removeAllListeners();
-        oldDriver.disconnect();
-        driverPool.delete(oldId);
+      const oldDrv = driverPool.get(dev.id);
+      if (oldDrv) {
+        oldDrv.removeAllListeners();
+        oldDrv.disconnect();
+        driverPool.delete(dev.id);
       }
-      deviceStates.delete(oldId);
-
-      dev.ip = arpIp;
-      dev.id = newId;
-      if (activeDevice?.id === oldId) activeDevice = dev;
-      persistState();
+      deviceStates.delete(dev.id);
+      upsertSavedDevice({ ...dev, ip: arpIp });
       broadcastState();
     }
 
-    // 2. إعادة الاتصال التلقائي الدائم بالشاشات المقترنة (أو الشاشة النشطة المقترنة) فور تشغيلها
     const st = deviceStates.get(dev.id)?.state;
-    if (dev.isPaired && st !== 'connected' && st !== 'connecting' && st !== 'awaitingPin') {
+    if (
+      dev.isPaired &&
+      st !== 'connected' &&
+      st !== 'connecting' &&
+      st !== 'awaitingPin' &&
+      st !== 'awaitingTvApproval'
+    ) {
       await ensurePersistentConnection(dev, { silentBackground: true });
     }
   }
@@ -371,27 +567,31 @@ async function triggerScan() {
 
   try {
     await discovery.scanNetwork((found) => {
-      const saved = savedDevices.find(
-        (s) => s.id === found.id || (s.macAddress && found.macAddress && s.macAddress === found.macAddress)
-      );
-      const merged = saved
-        ? {
-            ...found,
-            ...saved,
-            name: saved.userRenamed ? saved.name : found.name || saved.name,
-            macAddress: saved.macAddress || found.macAddress,
-            altMacAddress: saved.altMacAddress || found.altMacAddress,
-          }
-        : found;
+      const savedIdx = findMatchingSavedIndex(found);
+      let displayDev = found;
 
-      // حفظ أي شاشة مكتشفة تلقائياً في القائمة المحفوظة لتبقى دائماً جاهزة
-      upsertSavedDevice(merged);
-
-      const idx = discoveredDevices.findIndex((d) => d.id === merged.id);
-      if (idx === -1) {
-        discoveredDevices.push(merged);
+      if (savedIdx >= 0) {
+        // الشاشة مسجلة دائماً بالفعل: نحدّث الـ IP الحي وبياناتها دون إنشاء نسخة مكررة أو مسح اسمها المخصص!
+        displayDev = upsertSavedDevice(found);
+        // إذا كانت مقترنة أو غير متصلة نربطها في الخلفية تلقائياً فور ظهورها
+        const st = deviceStates.get(displayDev.id)?.state;
+        if (displayDev.isPaired && st !== 'connected' && st !== 'connecting') {
+          ensurePersistentConnection(displayDev, { silentBackground: true });
+        }
       } else {
-        discoveredDevices[idx] = { ...discoveredDevices[idx], ...merged };
+        displayDev = { ...found, isRegistered: false };
+      }
+
+      const idx = discoveredDevices.findIndex(
+        (d) =>
+          d.id === displayDev.id ||
+          (displayDev.macAddress && normalizeMac(d.macAddress) === displayDev.macAddress) ||
+          (d.ip === displayDev.ip && d.protocol === displayDev.protocol)
+      );
+      if (idx === -1) {
+        discoveredDevices.push(displayDev);
+      } else {
+        discoveredDevices[idx] = { ...discoveredDevices[idx], ...displayDev };
       }
       broadcastState();
     });
@@ -431,6 +631,7 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
   });
   res.end(JSON.stringify(obj));
 }
@@ -438,6 +639,15 @@ function sendJson(res, status, obj) {
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = urlObj.pathname;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    return res.end();
+  }
 
   if (req.method === 'GET' && pathname === '/api/events') {
     res.writeHead(200, {
@@ -460,6 +670,36 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true });
   }
 
+  // تسجيل شاشة مكتشفة بشكل دائم في أجهزتي دون إغلاق نافذة البحث (أو مع الاتصال الفوري)
+  if (req.method === 'POST' && pathname === '/api/register-device') {
+    const body = await readJsonBody(req);
+    const dev =
+      body.device ||
+      discoveredDevices.find((d) => d.id === body.deviceId) ||
+      savedDevices.find((d) => d.id === body.deviceId);
+    if (!dev) return sendJson(res, 400, { ok: false, error: 'الشاشة غير موجودة' });
+    const customName = body.name ? String(body.name).trim() : null;
+    const saved = upsertSavedDevice(
+      {
+        ...dev,
+        ...(customName ? { name: customName, userRenamed: true } : {}),
+        ...(body.room ? { room: String(body.room).trim() } : {}),
+      },
+      { forceRename: Boolean(customName) }
+    );
+    if (!activeDevice) {
+      activeDevice = saved;
+      persistState();
+    }
+    if (body.connectNow) {
+      selectAndConnectDevice(saved);
+    } else {
+      ensurePersistentConnection(saved, { silentBackground: true });
+      broadcastState();
+    }
+    return sendJson(res, 200, { ok: true, device: saved });
+  }
+
   if (req.method === 'POST' && pathname === '/api/connect') {
     const body = await readJsonBody(req);
     const dev =
@@ -478,14 +718,13 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true });
   }
 
-  // تسمية / إعادة تسمية أي شاشة بشكل دائم
-  if (req.method === 'POST' && pathname === '/api/rename-device') {
+  // تعديل شامل لبيانات أي شاشة مسجلة (الاسم، الغرفة، الماركة، الـ IP، الـ MAC، البروتوكول)
+  if (
+    req.method === 'POST' &&
+    (pathname === '/api/rename-device' || pathname === '/api/update-device')
+  ) {
     const body = await readJsonBody(req);
     const targetId = body.id || activeDevice?.id;
-    const newName = String(body.name || '').trim();
-    if (!targetId || !newName) {
-      return sendJson(res, 400, { ok: false, error: 'الاسم مطلوب' });
-    }
     const existing =
       savedDevices.find((d) => d.id === targetId) ||
       discoveredDevices.find((d) => d.id === targetId);
@@ -493,25 +732,81 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: 'الشاشة غير موجودة' });
     }
 
-    const updated = {
-      ...existing,
-      name: newName,
-      userRenamed: true,
-      _forceRename: true,
-    };
-    upsertSavedDevice(updated);
-
-    const drv = driverPool.get(targetId);
-    if (drv) {
-      drv.device.name = newName;
-      drv.device.userRenamed = true;
+    const newName = body.name !== undefined ? String(body.name).trim() : existing.name;
+    if (!newName) {
+      return sendJson(res, 400, { ok: false, error: 'الاسم مطلوب' });
     }
 
+    const newIp = body.ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(String(body.ip).trim())
+      ? String(body.ip).trim()
+      : existing.ip;
+    const newProto = body.protocol || existing.protocol;
+    const newBrand = body.brand || existing.brand;
+    const newMac =
+      body.macAddress !== undefined
+        ? normalizeMac(body.macAddress) || existing.macAddress
+        : existing.macAddress;
+
+    const ports = {
+      samsungTizen: 8002,
+      samsungLegacy: 55000,
+      androidTvV2: 6466,
+      vidaaMqtt: 36669,
+      rokuEcp: 8060,
+      dlnaUpnp: 1900,
+    };
+
+    const connectionChanged = newIp !== existing.ip || newProto !== existing.protocol;
+    if (connectionChanged) {
+      const oldDrv = driverPool.get(existing.id);
+      if (oldDrv) {
+        oldDrv.removeAllListeners();
+        oldDrv.disconnect();
+        driverPool.delete(existing.id);
+      }
+      deviceStates.delete(existing.id);
+    }
+
+    const idx = savedDevices.findIndex((d) => d.id === existing.id);
+    const newId = buildStableDeviceId(newIp, newProto, newMac);
+    const updated = {
+      ...existing,
+      id: newId,
+      name: newName,
+      room: body.room !== undefined ? String(body.room || '').trim() || null : existing.room || null,
+      ip: newIp,
+      brand: newBrand,
+      protocol: newProto,
+      port: newProto !== existing.protocol ? ports[newProto] || existing.port : existing.port,
+      macAddress: newMac,
+      userRenamed: true,
+      userEditedBrand: body.brand ? true : Boolean(existing.userEditedBrand),
+      isRegistered: true,
+    };
+
+    if (idx >= 0) {
+      savedDevices[idx] = updated;
+    } else {
+      savedDevices.push(updated);
+    }
+
+    migrateDriverKey(existing.id, updated);
+    if (activeDevice?.id === existing.id || activeDevice?.id === updated.id) {
+      activeDevice = updated;
+    }
+
+    const drv = driverPool.get(updated.id);
+    if (drv) {
+      drv.device = { ...drv.device, ...updated };
+    } else if (connectionChanged && activeDevice?.id === updated.id) {
+      ensurePersistentConnection(updated, { forceReconnect: true });
+    }
+
+    persistState();
     broadcastState();
-    return sendJson(res, 200, { ok: true, device: activeDevice });
+    return sendJson(res, 200, { ok: true, device: updated });
   }
 
-  // تفعيل / إلغاء التشغيل التلقائي الدائم للسيرفر مع بدء تشغيل الويندوز
   if (req.method === 'POST' && pathname === '/api/autostart') {
     const body = await readJsonBody(req);
     const enabled = setAutoStartEnabled(Boolean(body.enabled));
@@ -519,6 +814,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, autoStartEnabled: enabled });
   }
 
+  // تسجيل جهاز جديد بشكل دائم (يعمل حتى لو الشاشة مغلقة حالياً بدون أي فشل!)
   if (req.method === 'POST' && pathname === '/api/add-manual') {
     const body = await readJsonBody(req);
     const ip = String(body.ip || '').trim();
@@ -526,19 +822,40 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { ok: false, error: 'عنوان IP غير صالح' });
     }
     const customName = body.name ? String(body.name).trim() : undefined;
+    const manualMac = normalizeMac(body.macAddress);
     const dev = await discovery.probeSingleIp(ip, {
       customName,
       preferredBrand: body.brand || 'samsung',
       forcedProtocol: body.protocol || undefined,
+      knownMac: manualMac,
     });
     if (customName) {
+      dev.name = customName;
       dev.userRenamed = true;
     }
-    if (body.macAddress && String(body.macAddress).trim()) {
-      dev.macAddress = String(body.macAddress).trim().toUpperCase();
+    if (body.brand) {
+      dev.brand = body.brand;
+      dev.userEditedBrand = true;
     }
-    selectAndConnectDevice(dev);
-    return sendJson(res, 200, { ok: true, device: dev });
+    if (body.room) {
+      dev.room = String(body.room).trim();
+    }
+    if (manualMac) {
+      dev.macAddress = manualMac;
+    }
+
+    const saved = upsertSavedDevice(dev, { forceRename: Boolean(customName) });
+    if (body.saveOnly) {
+      if (!activeDevice) {
+        activeDevice = saved;
+        persistState();
+      }
+      ensurePersistentConnection(saved, { silentBackground: true });
+      broadcastState();
+    } else {
+      selectAndConnectDevice(saved);
+    }
+    return sendJson(res, 200, { ok: true, device: saved });
   }
 
   if (req.method === 'POST' && pathname === '/api/switch-protocol') {
@@ -565,12 +882,13 @@ const server = http.createServer(async (req, res) => {
     };
     const updated = {
       ...activeDevice,
-      id: `${activeDevice.ip}_${body.protocol}`,
+      id: buildStableDeviceId(activeDevice.ip, body.protocol, activeDevice.macAddress),
       protocol: body.protocol,
       port: ports[body.protocol] || activeDevice.port,
       isPaired: false,
+      isRegistered: true,
     };
-    savedDevices = savedDevices.filter((d) => d.id !== oldId);
+    savedDevices = savedDevices.map((d) => (d.id === oldId ? updated : d));
     selectAndConnectDevice(updated, { forceReconnect: true });
     return sendJson(res, 200, { ok: true });
   }
@@ -694,7 +1012,7 @@ const server = http.createServer(async (req, res) => {
   const ext = path.extname(safePath).toLowerCase();
   res.writeHead(200, {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
   });
   fs.createReadStream(safePath).pipe(res);
 });
@@ -713,7 +1031,7 @@ function startServer(portToTry) {
     loadSavedState();
     const urls = getPhoneUrls();
     console.log('\n============================================================');
-    console.log('  📺 ريموت الشاشات الذكي يعمل الآن! (اتصال دائم بكل الشاشات)');
+    console.log('  📺 ريموت الشاشات الذكي v1.2.0 يعمل الآن! (أجهزة متعددة مسجلة دائماً)');
     console.log('============================================================');
     console.log(`  💻 على الكمبيوتر: http://localhost:${activePort}`);
     if (urls.length > 0) {

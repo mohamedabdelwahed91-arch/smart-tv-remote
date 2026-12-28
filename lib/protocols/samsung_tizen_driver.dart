@@ -10,35 +10,63 @@ import '../services/wol_service.dart';
 import 'tv_driver.dart';
 
 /// مشغل شاشات سامسونج الذكية الحديثة (Tizen OS 2016+)
-/// يدعم الاتصال المشفر WSS على منفذ 8002 مع حفظ الـ Token لمنع تكرار رسالة السماح،
-/// والرجوع التلقائي لمنفذ 8001 للشاشات الأقدم، بالإضافة لتشغيل الشاشة عبر Wake-on-LAN.
+/// يدعم الاتصال المشفر WSS على منفذ 8002 مع حفظ الـ Token لكل شاشة بشكل مستقل،
+/// والتحكم الفوري بالصوت (0–100) عبر UPnP RenderingControl ومداخل HDMI المباشرة وWake-on-LAN.
 class SamsungTizenDriver extends TvDriver {
   static final String _encodedAppName =
       base64Encode(utf8.encode('Smart TV Remote'));
 
   WebSocket? _ws;
   StreamSubscription<dynamic>? _wsSub;
+  int? _cachedVolume;
+  Future<void>? _connectingFuture;
+  Timer? _wakePollTimer;
 
   SamsungTizenDriver(super.device);
 
   @override
+  int? get currentVolume => _cachedVolume;
+
+  String get _rcUrl =>
+      device.upnpRenderingControlUrl ??
+      'http://${device.ip}:9197/upnp/control/RenderingControl1';
+
+  @override
   Future<void> connect() async {
+    // عدم قطع نافذة الموافقة (Allow / سماح) المفتوحة على شاشة سامسونج أثناء انتظار المستخدم!
+    if (_ws != null &&
+        (state == TvConnectionState.awaitingTvApproval ||
+            state == TvConnectionState.connected)) {
+      return;
+    }
+    if (_connectingFuture != null) {
+      return _connectingFuture!;
+    }
+
+    _connectingFuture = _doConnect();
+    try {
+      await _connectingFuture;
+    } finally {
+      _connectingFuture = null;
+    }
+  }
+
+  Future<void> _doConnect() async {
     await disconnect();
     updateState(
-      device.pairingToken == null
+      device.pairingToken == null || device.pairingToken!.isEmpty
           ? TvConnectionState.awaitingTvApproval
           : TvConnectionState.connecting,
     );
 
-    // جلب عنوان الـ MAC للشاشة في الخلفية لدعم زر التشغيل (Wake-on-LAN)
-    _refreshMacAddressIfMissing();
+    unawaited(_refreshMetadataIfMissing());
+    unawaited(_readUpnpVolume());
 
-    final tokenQuery = device.pairingToken != null &&
-            device.pairingToken!.isNotEmpty
-        ? '&token=${Uri.encodeQueryComponent(device.pairingToken!)}'
-        : '';
+    final tokenQuery =
+        device.pairingToken != null && device.pairingToken!.isNotEmpty
+            ? '&token=${Uri.encodeQueryComponent(device.pairingToken!)}'
+            : '';
 
-    // 1. المحاولة الأولى: منفذ 8002 المشفر (WSS) المعتمد في شاشات سامسونج 2018+
     final wssUrl =
         'wss://${device.ip}:8002/api/v2/channels/samsung.remote.control?name=$_encodedAppName$tokenQuery';
     try {
@@ -51,22 +79,19 @@ class SamsungTizenDriver extends TvDriver {
       _ws?.pingInterval = const Duration(seconds: 25);
       _attachWebSocketListener();
       return;
-    } catch (_) {
-      // 2. المحاولة البديلة: منفذ 8001 غير المشفر لشاشات سامسونج 2016-2017
-    }
+    } catch (_) {}
 
     final wsUrl =
         'ws://${device.ip}:8001/api/v2/channels/samsung.remote.control?name=$_encodedAppName$tokenQuery';
     try {
-      _ws = await WebSocket.connect(wsUrl)
-          .timeout(const Duration(seconds: 6));
+      _ws = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 6));
       _ws?.pingInterval = const Duration(seconds: 25);
       _attachWebSocketListener();
-    } catch (e) {
+    } catch (_) {
       updateState(
         TvConnectionState.error,
         error:
-            'تعذر الاتصال بشاشة سامسونج (${device.ip}). تأكد أن الشاشة مفتوحة ومتصلة بنفس شبكة الواي فاي.',
+            'الشاشة مغلقة أو غير متصلة حالياً (${device.ip}). إذا كانت مغلقة اضغط زر الطاقة الأحمر لتشغيلها.',
       );
     }
   }
@@ -94,16 +119,25 @@ class SamsungTizenDriver extends TvDriver {
             }
             updateState(TvConnectionState.connected);
           } else if (event == 'ms.channel.unauthorized') {
+            // مسح التوكن القديم المنتهي ليظهر مربع السماح النظيف عند إعادة المحاولة
+            if (device.pairingToken != null) {
+              notifyDeviceUpdated(
+                device.copyWith(
+                  clearPairingToken: true,
+                  isPaired: false,
+                ),
+              );
+            }
             updateState(
               TvConnectionState.error,
               error:
-                  'تم رفض الإذن على شاشة سامسونج. أعد الاتصال واضغط "سماح / Allow" بالريموت الأصلي على الشاشة.',
+                  'طلبت شاشة سامسونج تأكيد الإذن من جديد. اضغط "إعادة المحاولة" ثم اختر "سماح / Allow" بالريموت الأصلي على الشاشة.',
             );
           } else if (event == 'ms.channel.timeOut') {
             updateState(
               TvConnectionState.error,
               error:
-                  'انتهت مهلة الموافقة على شاشة سامسونج. اضغط اتصال مرة أخرى ووافق على الشاشة.',
+                  'انتهت مهلة الموافقة على شاشة سامسونج. اضغط إعادة المحاولة ووافق على الشاشة.',
             );
           }
         } catch (_) {}
@@ -122,41 +156,190 @@ class SamsungTizenDriver extends TvDriver {
     );
   }
 
-  Future<void> _refreshMacAddressIfMissing() async {
-    if (device.macAddress != null && device.macAddress!.isNotEmpty) return;
+  Future<void> _refreshMetadataIfMissing() async {
+    if (device.macAddress != null &&
+        device.macAddress!.isNotEmpty &&
+        device.modelName != null) {
+      return;
+    }
+
+    String? body;
     try {
       final resp = await http
           .get(Uri.parse('http://${device.ip}:8001/api/v2/'))
           .timeout(const Duration(seconds: 2));
-      if (resp.statusCode == 200) {
-        final json = jsonDecode(resp.body) as Map<String, dynamic>;
-        final dev = json['device'] as Map<String, dynamic>?;
-        final mac = dev?['wifiMac'] as String?;
-        if (mac != null && mac.isNotEmpty && mac != 'none') {
-          notifyDeviceUpdated(device.copyWith(macAddress: mac));
+      if (resp.statusCode == 200) body = resp.body;
+    } catch (_) {}
+
+    if (body == null) {
+      HttpClient? client;
+      try {
+        client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 2)
+          ..badCertificateCallback = (cert, host, port) => true;
+        final req = await client
+            .getUrl(Uri.parse('https://${device.ip}:8002/api/v2/'))
+            .timeout(const Duration(seconds: 2));
+        final res = await req.close().timeout(const Duration(seconds: 2));
+        if (res.statusCode == 200) {
+          body = await res.transform(utf8.decoder).join();
         }
+      } catch (_) {
+      } finally {
+        client?.close(force: true);
+      }
+    }
+
+    if (body == null) return;
+    try {
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final dev = json['device'] as Map<String, dynamic>?;
+      final mac = TvDevice.normalizeMac(dev?['wifiMac'] as String?);
+      final model = dev?['modelName'] as String?;
+      if (mac != null || model != null) {
+        notifyDeviceUpdated(
+          device.copyWith(
+            macAddress: mac ?? device.macAddress,
+            modelName: model ?? device.modelName,
+          ),
+        );
       }
     } catch (_) {}
   }
 
+  Future<http.Response?> _sendUpnpSoap(String action, String innerXml) async {
+    const serviceType = 'urn:schemas-upnp-org:service:RenderingControl:1';
+    final envelope = '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        '<s:Body><u:$action xmlns:u="$serviceType">$innerXml</u:$action></s:Body>'
+        '</s:Envelope>';
+    try {
+      return await http
+          .post(
+            Uri.parse(_rcUrl),
+            headers: {
+              'Content-Type': 'text/xml; charset="utf-8"',
+              'SOAPAction': '"$serviceType#$action"',
+            },
+            body: envelope,
+          )
+          .timeout(const Duration(milliseconds: 1600));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<int?> _readUpnpVolume() async {
+    final resp = await _sendUpnpSoap(
+      'GetVolume',
+      '<InstanceID>0</InstanceID><Channel>Master</Channel>',
+    );
+    if (resp != null && resp.statusCode == 200) {
+      final m = RegExp(r'<CurrentVolume>\s*(\d+)\s*</CurrentVolume>')
+          .firstMatch(resp.body);
+      if (m != null) {
+        _cachedVolume = int.tryParse(m.group(1)!);
+      }
+    }
+    return _cachedVolume;
+  }
+
+  @override
+  Future<void> setVolumeLevel(int volume) async {
+    final clamped = volume.clamp(0, 100);
+    final prev = _cachedVolume;
+    _cachedVolume = clamped;
+
+    final resp = await _sendUpnpSoap(
+      'SetVolume',
+      '<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>$clamped</DesiredVolume>',
+    );
+    if (resp != null && resp.statusCode == 200) return;
+
+    if (prev != null && _ws != null && state == TvConnectionState.connected) {
+      final diff = (clamped - prev).clamp(-10, 10);
+      final key = diff > 0 ? RemoteKey.volUp : RemoteKey.volDown;
+      for (var i = 0; i < diff.abs(); i++) {
+        await sendKey(key);
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+      }
+    }
+  }
+
+  @override
+  Future<void> changeInputSource(String sourceKey) async {
+    const map = {
+      'tv': 'KEY_TV',
+      'hdmi1': 'KEY_HDMI1',
+      'hdmi2': 'KEY_HDMI2',
+      'hdmi3': 'KEY_HDMI3',
+      'av': 'KEY_AV1',
+    };
+    final code = map[sourceKey];
+    if (code == null) {
+      await sendKey(RemoteKey.source);
+      return;
+    }
+    if (_ws == null && state != TvConnectionState.awaitingTvApproval) {
+      await connect();
+    }
+    if (_ws == null || state != TvConnectionState.connected) return;
+    _ws?.add(jsonEncode(buildKeyPayload(code)));
+  }
+
+  Future<void> _wakeAndPollReconnect() async {
+    if (device.macAddress == null || device.macAddress!.isEmpty) return;
+    await WolService.wakeUp(
+      macAddress: device.macAddress!,
+      targetIp: device.ip,
+    );
+    _wakePollTimer?.cancel();
+    var tries = 0;
+    _wakePollTimer = Timer.periodic(const Duration(milliseconds: 2500), (t) async {
+      tries++;
+      if ((_ws != null && state == TvConnectionState.connected) || tries > 10) {
+        t.cancel();
+        return;
+      }
+      Socket? probe;
+      var reachable = false;
+      try {
+        probe = await Socket.connect(
+          device.ip,
+          8002,
+          timeout: const Duration(milliseconds: 750),
+        );
+        reachable = true;
+      } catch (_) {
+      } finally {
+        probe?.destroy();
+      }
+      if (reachable) {
+        t.cancel();
+        await connect();
+      }
+    });
+  }
+
   @override
   Future<void> sendKey(RemoteKey key) async {
-    // في حالة زر الطاقة والشاشة مغلقة: نرسل حزمة Wake-on-LAN لتشغيلها!
     if (key == RemoteKey.power &&
         (state != TvConnectionState.connected || _ws == null)) {
       if (device.macAddress != null && device.macAddress!.isNotEmpty) {
-        await WolService.wakeUp(
-          macAddress: device.macAddress!,
-          targetIp: device.ip,
-        );
+        updateState(TvConnectionState.connecting);
+        await _wakeAndPollReconnect();
         return;
       }
-      await connect();
+    }
+
+    if (_ws != null && state == TvConnectionState.awaitingTvApproval) {
+      return;
     }
 
     if (_ws == null || state != TvConnectionState.connected) {
       await connect();
-      if (_ws == null) return;
+      if (_ws == null || state != TvConnectionState.connected) return;
     }
 
     final samsungKey = mapKeyToSamsungCode(key);
@@ -187,7 +370,6 @@ class SamsungTizenDriver extends TvDriver {
       if (app == TvAppShortcut.browser) ...['org.tizen.browser', '3201907018784'],
     ];
 
-    // 1. عبر واجهة سامسونج REST API المباشرة (منفذ 8001)
     for (final id in candidateIds) {
       try {
         final resp = await http
@@ -201,12 +383,17 @@ class SamsungTizenDriver extends TvDriver {
       } catch (_) {}
     }
 
-    // 2. إذا لم يكن التطبيق مثبتاً كحزمة أصلية (مثل بعض التطبيقات الإقليمية)، نفتحه في متصفح سامسونج مباشرة
-    for (final browserId in const ['3202010022079', 'org.tizen.browser', '3201907018784']) {
+    for (final browserId in const [
+      '3202010022079',
+      'org.tizen.browser',
+      '3201907018784',
+    ]) {
       try {
         final resp = await http
             .post(
-              Uri.parse('http://${device.ip}:8001/api/v2/applications/$browserId'),
+              Uri.parse(
+                'http://${device.ip}:8001/api/v2/applications/$browserId',
+              ),
             )
             .timeout(const Duration(seconds: 2));
         if (resp.statusCode == 200 || resp.statusCode == 201) {
@@ -233,7 +420,6 @@ class SamsungTizenDriver extends TvDriver {
       } catch (_) {}
     }
 
-    // 3. بديل عبر WebSocket ed.apps.launch
     if (_ws != null && state == TvConnectionState.connected) {
       final wsLaunch = {
         'method': 'ms.channel.emit',
@@ -350,6 +536,7 @@ class SamsungTizenDriver extends TvDriver {
 
   @override
   Future<void> disconnect() async {
+    _wakePollTimer?.cancel();
     await _wsSub?.cancel();
     _wsSub = null;
     try {

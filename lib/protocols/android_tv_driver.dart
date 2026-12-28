@@ -267,6 +267,33 @@ class AndroidTvDriver extends TvDriver {
   }
 
   @override
+  Future<void> requestNewPin() async {
+    notifyDeviceUpdated(device.copyWith(isPaired: false));
+    await _startPairingSession();
+  }
+
+  @override
+  Future<void> changeInputSource(String sourceKey) async {
+    const sourceKeyCodes = {
+      'tv': 170,
+      'hdmi1': 243,
+      'hdmi2': 244,
+      'hdmi3': 245,
+      'av': 247,
+    };
+    final code = sourceKeyCodes[sourceKey];
+    if (code == null) {
+      await sendKey(RemoteKey.source);
+      return;
+    }
+    if (_remoteSocket == null || state != TvConnectionState.connected) {
+      await connect();
+      if (_remoteSocket == null || state != TvConnectionState.connected) return;
+    }
+    _remoteSocket?.add(AndroidTvProto.buildRemoteKeyInjectFrame(code));
+  }
+
+  @override
   Future<void> sendKey(RemoteKey key) async {
     if (key == RemoteKey.power &&
         state != TvConnectionState.connected &&

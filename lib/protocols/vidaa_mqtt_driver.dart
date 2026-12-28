@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
@@ -8,6 +9,7 @@ import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/remote_command.dart';
+import '../models/tv_device.dart';
 import '../services/wol_service.dart';
 import 'tv_driver.dart';
 
@@ -32,6 +34,7 @@ class VidaaMqttDriver extends TvDriver {
   Completer<bool>? _pinAttemptCompleter;
   List<Map<String, dynamic>> _installedApps = [];
   Completer<void>? _appsWaitCompleter;
+  Timer? _wakePollTimer;
 
   VidaaMqttDriver(super.device);
 
@@ -81,6 +84,7 @@ class VidaaMqttDriver extends TvDriver {
     updateState(TvConnectionState.connecting);
 
     _clientId = await _resolvePersistentClientId();
+    unawaited(_refreshVidaaMetadataIfMissing());
     unawaited(_readUpnpVolume());
 
     final tlsConnected = await _tryConnectMqtt(useTls: true);
@@ -436,6 +440,90 @@ class VidaaMqttDriver extends TvDriver {
     );
   }
 
+  Future<void> _refreshVidaaMetadataIfMissing() async {
+    if (device.macAddress != null &&
+        device.macAddress!.isNotEmpty &&
+        device.modelName != null) {
+      return;
+    }
+    try {
+      final results = await Future.wait([
+        http
+            .get(Uri.parse('http://${device.ip}:38400/MediaServer/rendererdevicedesc.xml'))
+            .timeout(const Duration(milliseconds: 1500))
+            .then<http.Response?>((r) => r.statusCode == 200 ? r : null)
+            .catchError((_) => null),
+        http
+            .get(Uri.parse('http://${device.ip}:56790/dd.xml'))
+            .timeout(const Duration(milliseconds: 1300))
+            .then<http.Response?>((r) => r.statusCode == 200 ? r : null)
+            .catchError((_) => null),
+      ]);
+      final xml = results[0]?.body ?? '';
+      final dialXml = results[1]?.body ?? '';
+      if (xml.isEmpty && dialXml.isEmpty) return;
+
+      final wifiHex =
+          RegExp(r'macWifi=([0-9a-fA-F:]{12,17})').firstMatch(xml)?.group(1);
+      final ethHex = RegExp(r'(?:macEthernet|\bmac)=([0-9a-fA-F:]{12,17})')
+          .firstMatch(xml)
+          ?.group(1);
+      final retailModel = RegExp(r'<modelName>([^<]+)</modelName>', caseSensitive: false)
+          .firstMatch(dialXml)
+          ?.group(1)
+          ?.trim();
+      final boardModel =
+          RegExp(r'model_name=([^\r\n<]+)').firstMatch(xml)?.group(1)?.trim();
+      final macWifi = TvDevice.normalizeMac(wifiHex) ?? TvDevice.normalizeMac(ethHex);
+      final macEth = TvDevice.normalizeMac(ethHex);
+      final model = retailModel ?? boardModel;
+
+      if (macWifi != null || model != null) {
+        notifyDeviceUpdated(
+          device.copyWith(
+            macAddress: macWifi ?? device.macAddress,
+            altMacAddress: macEth ?? device.altMacAddress,
+            modelName: model ?? device.modelName,
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _wakeAndPollReconnect(Set<String> macs) async {
+    for (final mac in macs) {
+      await WolService.wakeUp(macAddress: mac, targetIp: device.ip);
+    }
+    _wakePollTimer?.cancel();
+    var tries = 0;
+    _wakePollTimer = Timer.periodic(const Duration(milliseconds: 2800), (t) async {
+      tries++;
+      if ((_client?.connectionStatus?.state == MqttConnectionState.connected &&
+              state == TvConnectionState.connected) ||
+          tries > 10) {
+        t.cancel();
+        return;
+      }
+      Socket? probe;
+      var reachable = false;
+      try {
+        probe = await Socket.connect(
+          device.ip,
+          device.port,
+          timeout: const Duration(milliseconds: 850),
+        );
+        reachable = true;
+      } catch (_) {
+      } finally {
+        probe?.destroy();
+      }
+      if (reachable) {
+        t.cancel();
+        await connect();
+      }
+    });
+  }
+
   @override
   Future<void> sendKey(RemoteKey key) async {
     if (key == RemoteKey.power && state != TvConnectionState.connected) {
@@ -446,9 +534,8 @@ class VidaaMqttDriver extends TvDriver {
           device.altMacAddress!,
       };
       if (macs.isNotEmpty) {
-        for (final mac in macs) {
-          await WolService.wakeUp(macAddress: mac, targetIp: device.ip);
-        }
+        updateState(TvConnectionState.connecting);
+        await _wakeAndPollReconnect(macs);
         return;
       }
     }
@@ -719,6 +806,7 @@ class VidaaMqttDriver extends TvDriver {
 
   @override
   Future<void> disconnect() async {
+    _wakePollTimer?.cancel();
     _pinDialogOpenOnTv = false;
     await _updatesSub?.cancel();
     _updatesSub = null;

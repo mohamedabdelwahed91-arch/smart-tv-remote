@@ -1,7 +1,7 @@
 name: smart_tv_remote
 description: تطبيق ريموت ذكي شامل للتحكم في شاشات سامسونج وتوشيبا وهاير عبر شبكة الواي فاي (Wi-Fi).
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.2.0+3
 
 environment:
   sdk: '>=3.2.0 <4.0.0'

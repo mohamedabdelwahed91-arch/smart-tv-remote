@@ -141,6 +141,77 @@ button {
   box-shadow: 0 0 14px rgba(255, 61, 87, 0.25);
 }
 
+/* شريط التبديل الفوري بين أجهزتي المسجلة دائماً */
+.quick-saved-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow-x: auto;
+  padding: 2px 1px 4px;
+  scrollbar-width: none;
+}
+.quick-saved-bar::-webkit-scrollbar {
+  display: none;
+}
+.saved-tv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #121826;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 999px;
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.14s ease;
+}
+.saved-tv-chip.active {
+  background: var(--accent-glow);
+  border-color: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+.saved-tv-chip .brand-tag {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 900;
+}
+.saved-tv-chip .mini-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.28);
+}
+.saved-tv-chip .mini-dot.online {
+  background: #00e676;
+  box-shadow: 0 0 6px #00e676;
+}
+.saved-tv-chip .mini-dot.pending {
+  background: #ffab00;
+}
+.add-tv-chip {
+  border-style: dashed;
+  color: var(--accent);
+  border-color: rgba(0, 229, 255, 0.38);
+}
+
+.toast-notice {
+  background: rgba(0, 230, 118, 0.16);
+  border: 1px solid rgba(0, 230, 118, 0.5);
+  color: #b9f6ca;
+  border-radius: 12px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-align: center;
+}
+
 /* تنبيهات الحالة */
 .status-banner {
   background: rgba(41, 121, 255, 0.16);
@@ -593,6 +664,42 @@ button {
   font-weight: 700;
   color: var(--muted);
   margin: 12px 0 8px;
+}
+.count-badge {
+  background: rgba(0, 229, 255, 0.16);
+  color: var(--accent);
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+.reg-btn {
+  background: rgba(0, 229, 255, 0.15);
+  border: 1px solid rgba(0, 229, 255, 0.45);
+  color: #84ffff;
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.dual-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+.danger-btn {
+  background: linear-gradient(135deg, #ff416c, #ff4b2b);
+  color: #fff;
+  padding: 10px 16px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.live-pill.pinned {
+  background: rgba(0, 229, 255, 0.15);
+  color: #84ffff;
 }
 .scan-badge {
   color: var(--accent);

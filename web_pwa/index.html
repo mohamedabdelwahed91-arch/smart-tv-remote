@@ -7,11 +7,11 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ريموت الشاشات" />
-  <link rel="manifest" href="/manifest.json" />
+  <link rel="manifest" href="/manifest.json?v=1.2.0" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>ريموت الشاشات الذكي — سامسونج • توشيبا • هاير</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=1.2.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -20,7 +20,7 @@
       <button id="btnOpenDevices" class="device-pill" type="button">
         <span id="statusDot" class="status-dot"></span>
         <div class="device-pill-text">
-          <div id="activeTvName" class="tv-title">اضغط لاختيار شاشة على الواي فاي</div>
+          <div id="activeTvName" class="tv-title">اضغط لاختيار أو تسجيل شاشة</div>
           <div id="activeTvSub" class="tv-sub">سامسونج • توشيبا • هاير</div>
         </div>
         <span class="chevron">▾</span>
@@ -37,8 +37,12 @@
       </button>
     </header>
 
-    <!-- تنبيه الحالة (موافقة سامسونج / PIN / خطأ) -->
+    <!-- شريط أجهزتي المسجلة دائماً للتبديل الفوري بضغطة واحدة (يدعم أكثر من شاشة لنفس الماركة) -->
+    <div id="quickSavedBar" class="quick-saved-bar"></div>
+
+    <!-- تنبيه الحالة (موافقة سامسونج / PIN / خطأ / إشعار حفظ) -->
     <div id="statusBanner" class="status-banner hidden"></div>
+    <div id="toastNotice" class="toast-notice hidden"></div>
 
     <!-- التبويبات الأربعة -->
     <nav class="mode-tabs">
@@ -204,10 +208,10 @@
         <div class="settings-card">
           <div class="setting-row">
             <div>
-              <div class="setting-label">اسم الشاشة الحالية</div>
+              <div class="setting-label">إدارة وتعديل بيانات الشاشة الحالية</div>
               <div id="currentTvCustomName" class="setting-sub">لم يتم اختيار شاشة بعد</div>
             </div>
-            <button id="btnRenameActiveTv" class="outline-btn" type="button">✏️ تسمية الشاشة</button>
+            <button id="btnRenameActiveTv" class="outline-btn" type="button">✏️ تعديل / تسمية</button>
           </div>
 
           <div class="setting-row">
@@ -231,6 +235,10 @@
             <input id="chkHaptic" type="checkbox" checked />
           </div>
 
+          <button id="btnOpenManageDevices" class="outline-btn full-w" type="button">
+            📺 إدارة أجهزتي المسجلة أو إضافة شاشة جديدة
+          </button>
+
           <button id="btnInstallPwa" class="primary-btn hidden" type="button">
             📲 تثبيت الريموت كأبلكيشن على الموبايل
           </button>
@@ -239,41 +247,55 @@
     </main>
   </div>
 
-  <!-- نافذة البحث وإضافة الشاشات على الواي فاي -->
+  <!-- نافذة إدارة الأجهزة المسجلة دائماً والبحث التلقائي -->
   <div id="sheetDevices" class="modal-backdrop hidden">
     <div class="bottom-sheet">
       <div class="sheet-handle"></div>
       <div class="sheet-header">
-        <h3>📺 الاتصال بشاشة على الواي فاي</h3>
-        <button id="btnToggleManual" class="text-btn" type="button">+ إضافة بـ IP</button>
+        <h3>📺 أجهزتي المسجلة والبحث</h3>
+        <button id="btnToggleManual" class="text-btn" type="button">+ تسجيل جهاز جديد</button>
         <button class="close-x" data-close="sheetDevices" type="button">✕</button>
       </div>
 
-      <!-- قسم البحث التلقائي -->
+      <!-- قسم الأجهزة المسجلة والبحث التلقائي -->
       <div id="autoScanView">
         <div class="brand-chips">
-          <button class="chip active" data-brand="all" type="button">الكل</button>
-          <button class="chip" data-brand="samsung" type="button">سامسونج</button>
-          <button class="chip" data-brand="toshiba" type="button">توشيبا</button>
-          <button class="chip" data-brand="haier" type="button">هاير</button>
-          <button id="btnRescan" class="chip rescan-chip" type="button">🔄 بحث الآن</button>
+          <button id="chipBrandAll" class="chip active" data-brand="all" type="button">الكل</button>
+          <button id="chipBrandSamsung" class="chip" data-brand="samsung" type="button">سامسونج</button>
+          <button id="chipBrandToshiba" class="chip" data-brand="toshiba" type="button">توشيبا</button>
+          <button id="chipBrandHaier" class="chip" data-brand="haier" type="button">هاير</button>
+          <button id="btnRescan" class="chip rescan-chip" type="button">🔄 فحص الشبكة</button>
         </div>
 
-        <div id="savedDevicesSection" class="hidden">
-          <div class="list-heading">الشاشات المحفوظة</div>
+        <div id="savedDevicesSection">
+          <div class="list-heading">
+            <span>📌 أجهزتي المسجلة دائماً (محفوظة ولا تُمسح)</span>
+            <span id="savedCountBadge" class="count-badge">0</span>
+          </div>
           <div id="savedDevicesList"></div>
         </div>
 
         <div class="list-heading">
-          <span>الشاشات المكتشفة على الشبكة</span>
-          <span id="scanSpinner" class="scan-badge hidden">جاري الفحص...</span>
+          <span>📡 شاشات جديدة مكتشفة على الواي فاي</span>
+          <span id="scanSpinner" class="scan-badge hidden">جاري فحص كل الشاشات...</span>
         </div>
         <div id="discoveredDevicesList"></div>
       </div>
 
-      <!-- قسم الإضافة اليدوية بالـ IP -->
+      <!-- قسم تسجيل جهاز جديد بشكل دائم (يدعم أكثر من شاشة لنفس الماركة حتى لو مغلقة!) -->
       <form id="manualAddForm" class="manual-form hidden">
-        <p class="form-hint">أدخل عنوان IP الشاشة من (إعدادات الشاشة ← الشبكة ← حالة الشبكة):</p>
+        <p class="form-hint">سجّل أي عدد من شاشات سامسونج أو توشيبا أو هاير بشكل دائم (حتى لو الشاشة مغلقة حالياً):</p>
+
+        <label>اختر اسم الغرفة السريع أو اكتب اسماً مميزاً</label>
+        <div class="preset-names">
+          <button class="chip add-room-preset" type="button" data-room="شاشة الصالة">شاشة الصالة</button>
+          <button class="chip add-room-preset" type="button" data-room="شاشة غرفة النوم">شاشة غرفة النوم</button>
+          <button class="chip add-room-preset" type="button" data-room="شاشة الليفينج">شاشة الليفينج</button>
+          <button class="chip add-room-preset" type="button" data-room="شاشة الأطفال">شاشة الأطفال</button>
+          <button class="chip add-room-preset" type="button" data-room="شاشة المكتب">شاشة المكتب</button>
+        </div>
+        <input id="manName" type="text" placeholder="مثلاً: سامسونج الصالة / سامسونج النوم / توشيبا..." />
+
         <label>ماركة الشاشة</label>
         <select id="manBrand">
           <option value="samsung">سامسونج (Samsung)</option>
@@ -282,27 +304,27 @@
           <option value="generic">شاشة سمارت أخرى</option>
         </select>
 
-        <label>عنوان IP الشاشة (مطلوب)</label>
-        <input id="manIp" type="text" dir="ltr" placeholder="192.168.1.50" required />
+        <label>عنوان IP الشاشة من إعدادات الشبكة (مطلوب)</label>
+        <input id="manIp" type="text" dir="ltr" placeholder="192.168.8.155" required />
 
         <label>نظام تشغيل الشاشة</label>
         <select id="manProtocol">
           <option value="">اكتشاف تلقائي ذكي للنظام (موصى به)</option>
           <option value="samsungTizen">Samsung Tizen (شاشات سامسونج 2016+)</option>
-          <option value="androidTvV2">Android TV / Google TV (توشيبا وهاير)</option>
           <option value="vidaaMqtt">نظام VIDAA (توشيبا / هايسنس)</option>
+          <option value="androidTvV2">Android TV / Google TV (توشيبا وهاير)</option>
           <option value="rokuEcp">نظام Roku TV (توشيبا / هاير)</option>
           <option value="samsungLegacy">Samsung Legacy (سامسونج قبل 2016)</option>
           <option value="dlnaUpnp">DLNA / UPnP عام (صوت وميديا)</option>
         </select>
 
-        <label>اسم الشاشة (اختياري)</label>
-        <input id="manName" type="text" placeholder="مثلاً: شاشة الصالة" />
-
-        <label>عنوان MAC لتشغيل الشاشة وهي مطفية (اختياري)</label>
+        <label>عنوان MAC لتشغيل الشاشة وهي مغلقة (اختياري - يُكتشف تلقائياً عند فتحها)</label>
         <input id="manMac" type="text" dir="ltr" placeholder="AA:BB:CC:DD:EE:FF" />
 
-        <button id="btnSubmitManual" class="primary-btn" type="submit">اتصال وحفظ الشاشة</button>
+        <div class="dual-actions">
+          <button id="btnSaveOnlyManual" class="outline-btn" type="button">📌 تسجيل وحفظ دائم فقط</button>
+          <button id="btnSubmitManual" class="primary-btn" type="submit">🔗 تسجيل واتصال الآن</button>
+        </div>
       </form>
     </div>
   </div>
@@ -339,9 +361,9 @@
     <div class="dialog-card">
       <h3>⚙️ اختر نظام تشغيل الشاشة</h3>
       <div class="protocol-options">
-        <button class="proto-opt" data-proto="androidTvV2" type="button">Android TV / Google TV (توشيبا وهاير)</button>
-        <button class="proto-opt" data-proto="vidaaMqtt" type="button">نظام VIDAA (توشيبا / هايسنس)</button>
         <button class="proto-opt" data-proto="samsungTizen" type="button">Samsung Tizen (سامسونج 2016+)</button>
+        <button class="proto-opt" data-proto="vidaaMqtt" type="button">نظام VIDAA (توشيبا / هايسنس)</button>
+        <button class="proto-opt" data-proto="androidTvV2" type="button">Android TV / Google TV (توشيبا وهاير)</button>
         <button class="proto-opt" data-proto="samsungLegacy" type="button">Samsung Legacy (سامسونج قبل 2016)</button>
         <button class="proto-opt" data-proto="rokuEcp" type="button">نظام Roku TV</button>
         <button class="proto-opt" data-proto="dlnaUpnp" type="button">DLNA / UPnP عام (صوت وميديا)</button>
@@ -350,11 +372,11 @@
     </div>
   </div>
 
-  <!-- نافذة تسمية الشاشة باسم مخصص دائم -->
+  <!-- نافذة تعديل وتسمية الشاشة المسجلة بشكل دائم (الاسم، الغرفة، الماركة، الـ IP، الـ MAC) -->
   <div id="modalRename" class="modal-backdrop hidden">
     <div class="dialog-card">
-      <h3>✏️ تسمية الشاشة</h3>
-      <p class="form-hint">اختر اسماً سريعاً أو اكتب الاسم الذي تريده (سيُحفظ بشكل دائم):</p>
+      <h3>✏️ تعديل بيانات الشاشة المحفوظة</h3>
+      <p class="form-hint">عدّل اسم الغرفة أو الماركة أو الـ IP (تُحفظ البيانات بشكل دائم ولا تُمسح):</p>
       <div class="preset-names">
         <button class="chip preset-name-btn" type="button" data-preset="شاشة الصالة">شاشة الصالة</button>
         <button class="chip preset-name-btn" type="button" data-preset="شاشة غرفة النوم">شاشة غرفة النوم</button>
@@ -362,10 +384,39 @@
         <button class="chip preset-name-btn" type="button" data-preset="شاشة الأطفال">شاشة الأطفال</button>
         <button class="chip preset-name-btn" type="button" data-preset="شاشة المكتب">شاشة المكتب</button>
       </div>
-      <input id="inputRenameTv" type="text" placeholder="اكتب اسم الشاشة هنا..." maxlength="40" />
+
+      <label>اسم الشاشة</label>
+      <input id="inputRenameTv" type="text" placeholder="اكتب اسم الشاشة هنا..." maxlength="45" />
+
+      <label>الماركة</label>
+      <select id="editTvBrand">
+        <option value="samsung">سامسونج (Samsung)</option>
+        <option value="toshiba">توشيبا (Toshiba)</option>
+        <option value="haier">هاير (Haier)</option>
+        <option value="generic">شاشة سمارت أخرى</option>
+      </select>
+
+      <label>عنوان IP الشاشة</label>
+      <input id="editTvIp" type="text" dir="ltr" placeholder="192.168.8.155" />
+
+      <label>عنوان MAC (للتشغيل عن بُعد والتعرف التلقائي)</label>
+      <input id="editTvMac" type="text" dir="ltr" placeholder="AA:BB:CC:DD:EE:FF" />
+
       <div class="dialog-actions">
         <button class="outline-btn" data-close="modalRename" type="button">إلغاء</button>
-        <button id="btnSaveRename" class="primary-btn" type="button">حفظ الاسم</button>
+        <button id="btnSaveRename" class="primary-btn" type="button">💾 حفظ دائم</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- نافذة تأكيد حذف شاشة مسجلة -->
+  <div id="modalConfirmDelete" class="modal-backdrop hidden">
+    <div class="dialog-card">
+      <h3>🗑️ حذف الشاشة من أجهزتي؟</h3>
+      <p id="deleteConfirmText" class="form-hint"></p>
+      <div class="dialog-actions">
+        <button class="outline-btn" data-close="modalConfirmDelete" type="button">تراجع</button>
+        <button id="btnConfirmDelete" class="danger-btn" type="button">حذف الشاشة</button>
       </div>
     </div>
   </div>
@@ -381,6 +432,6 @@
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=1.2.0"></script>
 </body>
 </html>

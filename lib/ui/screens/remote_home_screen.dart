@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../controllers/remote_controller.dart';
 import '../../models/remote_command.dart';
 import '../../models/tv_brand.dart';
+import '../../models/tv_device.dart';
 import '../../protocols/tv_driver.dart';
 import '../widgets/device_discovery_sheet.dart';
 import '../widgets/pin_pairing_dialog.dart';
@@ -52,12 +53,15 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
     }
   }
 
-  void _openDiscoverySheet() {
+  void _openDiscoverySheet({bool openManual = false}) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => DeviceDiscoverySheet(controller: widget.controller),
+      builder: (_) => DeviceDiscoverySheet(
+        controller: widget.controller,
+        initialShowManualForm: openManual,
+      ),
     );
   }
 
@@ -75,6 +79,7 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
             child: Column(
               children: [
                 _buildTopBar(accent),
+                _buildQuickSavedDevicesBar(accent),
                 _buildConnectionStatusBanner(accent),
                 _buildModeTabs(accent),
                 Expanded(
@@ -124,7 +129,7 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
           Expanded(
             child: InkWell(
               borderRadius: BorderRadius.circular(20),
-              onTap: _openDiscoverySheet,
+              onTap: () => _openDiscoverySheet(),
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -219,6 +224,119 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // شريط التبديل الفوري بين جميع أجهزتي المسجلة دائماً (أكثر من سامسونج + توشيبا + هاير)
+  // ---------------------------------------------------------------------------
+  Widget _buildQuickSavedDevicesBar(Color accent) {
+    final saved = widget.controller.savedDevices;
+
+    return SizedBox(
+      height: 40,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
+        children: [
+          for (final dev in saved) ...[
+            _buildSavedDeviceChip(dev),
+            const SizedBox(width: 7),
+          ],
+          ActionChip(
+            backgroundColor: const Color(0xFF121826),
+            side: BorderSide(
+              color: const Color(0xFF00E5FF).withAlpha(102),
+            ),
+            avatar: const Icon(
+              Icons.add_rounded,
+              size: 16,
+              color: Color(0xFF00E5FF),
+            ),
+            label: const Text(
+              'تسجيل جهاز',
+              style: TextStyle(
+                color: Color(0xFF00E5FF),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            onPressed: () => _openDiscoverySheet(openManual: true),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSavedDeviceChip(TvDevice dev) {
+    final isActive = widget.controller.activeDevice?.id == dev.id;
+    final st = widget.controller.stateForDevice(dev.id);
+    final brandColor = dev.brand.accentColor;
+
+    Color dotColor = Colors.white30;
+    if (st == TvConnectionState.connected) {
+      dotColor = const Color(0xFF00E676);
+    } else if (st == TvConnectionState.connecting ||
+        st == TvConnectionState.awaitingPin ||
+        st == TvConnectionState.awaitingTvApproval) {
+      dotColor = const Color(0xFFFFAB00);
+    }
+
+    return GestureDetector(
+      onTap: () => widget.controller.connectToDevice(dev),
+      onLongPress: () => showEditTvDialog(context, widget.controller, dev),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: isActive ? brandColor.withAlpha(51) : const Color(0xFF121826),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: isActive ? brandColor : Colors.white12,
+            width: isActive ? 1.3 : 1.0,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 18,
+              height: 18,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: brandColor.withAlpha(51),
+                shape: BoxShape.circle,
+              ),
+              child: Text(
+                dev.brand.englishName.substring(0, 1),
+                style: TextStyle(
+                  color: brandColor,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+            const SizedBox(width: 5),
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              dev.name,
+              style: TextStyle(
+                color: isActive ? Colors.white : Colors.white70,
+                fontSize: 12,
+                fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -959,20 +1077,20 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.edit_note_rounded),
                   title: const Text(
-                    'اسم الشاشة الحالية',
+                    'بيانات وتسمية الشاشة الحالية',
                     style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    '${c.activeDevice!.name} (${c.activeDevice!.ip})',
+                    '${c.activeDevice!.name} (${c.activeDevice!.brand.arabicName} • ${c.activeDevice!.ip})',
                     style: const TextStyle(fontSize: 12, color: Colors.white60),
                   ),
                   trailing: TextButton(
-                    onPressed: () => showRenameTvDialog(
+                    onPressed: () => showEditTvDialog(
                       context,
                       c,
                       c.activeDevice!,
                     ),
-                    child: const Text('تسمية'),
+                    child: const Text('تعديل'),
                   ),
                 ),
                 const Divider(color: Colors.white10),
@@ -993,6 +1111,15 @@ class _RemoteHomeScreenState extends State<RemoteHomeScreen> {
                   ),
                 ),
               ],
+              const Divider(color: Colors.white10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () => _openDiscoverySheet(),
+                  icon: const Icon(Icons.devices_rounded, size: 18),
+                  label: const Text('إدارة أجهزتي المسجلة أو تسجيل شاشة جديدة'),
+                ),
+              ),
             ],
           ),
         ),
